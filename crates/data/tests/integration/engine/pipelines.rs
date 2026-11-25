@@ -538,13 +538,20 @@ fn test_process_pipeline_depth_publishes_on_pipeline_topic_only(
 }
 
 #[rstest]
+#[case::cache_enabled(false)]
+#[case::cache_disabled(true)]
 fn test_process_pipeline_custom_data_publishes_on_pipeline_topic_only(
+    #[case] disable_historical_cache: bool,
     stub_msgbus: Rc<RefCell<MessageBus>>,
 ) {
     let _ = stub_msgbus;
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
-    let mut data_engine = DataEngine::new(clock, cache, None);
+    let config = DataEngineConfig {
+        disable_historical_cache,
+        ..DataEngineConfig::default()
+    };
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
 
     let custom = stub_custom_data(
         7_000,
@@ -572,6 +579,10 @@ fn test_process_pipeline_custom_data_publishes_on_pipeline_topic_only(
     let pipeline_messages = pipeline_saver.get_messages();
     assert_eq!(pipeline_messages.len(), 1);
     assert_eq!(pipeline_messages[0], custom);
+    assert_eq!(
+        cache.borrow().custom_data(&custom.data_type),
+        (!disable_historical_cache).then_some(&custom),
+    );
 }
 
 #[rstest]

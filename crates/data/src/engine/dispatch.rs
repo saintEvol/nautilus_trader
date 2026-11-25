@@ -223,6 +223,9 @@ impl DataEngine {
 
     pub(super) fn handle_custom_data(&self, custom: &CustomData) {
         log::debug!("Processing custom data: {}", custom.data.type_name());
+        if let Err(e) = self.cache.borrow_mut().add_custom_data(custom.clone()) {
+            log_error_on_cache_insert(&e);
+        }
         let topic = switchboard::get_custom_topic(&custom.data_type);
         msgbus::publish_any(topic, custom);
     }
@@ -383,6 +386,11 @@ impl DataEngine {
 
     pub(super) fn handle_custom_data_pipeline(&self, custom: &CustomData) {
         log::debug!("Pipeline custom data: {}", custom.data.type_name());
+        if self.pipeline_cache_writes_allowed()
+            && let Err(e) = self.cache.borrow_mut().add_custom_data(custom.clone())
+        {
+            log_error_on_cache_insert(&e);
+        }
         let topic = switchboard::get_pipeline_custom_topic(&custom.data_type);
         msgbus::publish_any(topic, custom);
     }

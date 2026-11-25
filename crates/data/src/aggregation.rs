@@ -2090,34 +2090,60 @@ impl FixedTickSchemeRounder {
             scheme: FixedTickScheme::new(tick)?,
         })
     }
-
-    fn round_one(&self, raw: f64, precision: u8, use_bid_rounding: bool) -> Price {
-        if raw >= 0.0 {
-            let p = if use_bid_rounding {
-                self.scheme.next_bid_price(raw, 0, precision)
-            } else {
-                self.scheme.next_ask_price(raw, 0, precision)
-            };
-            p.unwrap_or_else(|| Price::new(raw, precision))
-        } else {
-            let p = if use_bid_rounding {
-                self.scheme.next_ask_price(-raw, 0, precision)
-            } else {
-                self.scheme.next_bid_price(-raw, 0, precision)
-            };
-
-            p.map_or_else(|| Price::new(raw, precision), |q| -q)
-        }
-    }
 }
 
 impl SpreadPriceRounder for FixedTickSchemeRounder {
     fn round_prices(&self, raw_bid: f64, raw_ask: f64, precision: u8) -> (Price, Price) {
-        (
-            self.round_one(raw_bid, precision, true),
-            self.round_one(raw_ask, precision, false),
-        )
+        round_spread_prices(&self.scheme, raw_bid, raw_ask, precision)
     }
+}
+
+/// Rounder for spread quotes using a registered tick scheme.
+pub struct TickSchemePriceRounder {
+    scheme: &'static dyn TickSchemeRule,
+}
+
+impl TickSchemePriceRounder {
+    /// Creates a rounder for the registered scheme.
+    #[must_use]
+    pub const fn new(scheme: &'static dyn TickSchemeRule) -> Self {
+        Self { scheme }
+    }
+}
+
+impl Debug for TickSchemePriceRounder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(TickSchemePriceRounder))
+            .field("scheme", &self.scheme.to_string())
+            .finish()
+    }
+}
+
+impl SpreadPriceRounder for TickSchemePriceRounder {
+    fn round_prices(&self, raw_bid: f64, raw_ask: f64, precision: u8) -> (Price, Price) {
+        round_spread_prices(self.scheme, raw_bid, raw_ask, precision)
+    }
+}
+
+fn round_spread_prices(
+    scheme: &dyn TickSchemeRule,
+    raw_bid: f64,
+    raw_ask: f64,
+    precision: u8,
+) -> (Price, Price) {
+    let round = |raw: f64, is_bid: bool| {
+        let negative = raw < 0.0;
+        let rounded = if is_bid ^ negative {
+            scheme.next_bid_price(raw.abs(), 0, precision)
+        } else {
+            scheme.next_ask_price(raw.abs(), 0, precision)
+        };
+        rounded.map_or_else(
+            || Price::new(raw, precision),
+            |price| if negative { -price } else { price },
+        )
+    };
+    (round(raw_bid, true), round(raw_ask, false))
 }
 
 /// Spread quote aggregator: builds synthetic quotes from leg quotes.
@@ -8074,6 +8100,27 @@ mod tests {
         assert_eq!(permanent_quotes[0].bid_price, Price::from("-10.10"));
         assert_eq!(permanent_quotes[0].ask_price, Price::from("-9.90"));
         assert!(!permanent_agg.vega_pricing_temporarily_disabled);
+    }
+
+    #[rstest]
+    fn test_registered_spread_tick_scheme_rounds_negative_bid_and_ask_outward() {
+        use nautilus_model::instruments::{
+            TickScheme, TieredTickScheme, register_tick_scheme, tick_scheme_rule_from_name,
+        };
+
+        const NAME: &str = "registered_spread_quote_negative_test";
+        let scheme = TieredTickScheme::new(
+            &[(0.05, 10.0, 0.05), (10.0, f64::INFINITY, 0.25)],
+            2,
+            1_000,
+        )
+        .unwrap();
+        register_tick_scheme(NAME, TickScheme::Tiered(scheme)).unwrap();
+        let rounder = TickSchemePriceRounder::new(tick_scheme_rule_from_name(NAME).unwrap());
+        assert_eq!(
+            rounder.round_prices(-10.16, -9.93, 2),
+            (Price::from("-10.25"), Price::from("-9.90")),
+        );
     }
 
     #[rstest]

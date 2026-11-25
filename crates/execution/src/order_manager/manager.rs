@@ -28,13 +28,23 @@ use nautilus_model::{
         OrderCanceled, OrderEvent, OrderEventAny, OrderExpired, OrderFilled, OrderRejected,
         OrderUpdated,
     },
-    identifiers::{ClientId, ClientOrderId, PositionId},
+    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId},
     instruments::Instrument,
     orders::{Order, OrderAny},
     types::Quantity,
 };
 
 use super::OrderManagerAction;
+
+/// Identifies generated leg fills whose order is represented by the parent spread.
+pub(crate) fn is_synthetic_leg_fill(
+    fill: &OrderFilled,
+    is_spread: impl FnOnce(&InstrumentId) -> Option<bool>,
+) -> bool {
+    (fill.client_order_id.as_str().contains("-LEG-")
+        || fill.venue_order_id.as_str().contains("-LEG-"))
+        && is_spread(&fill.instrument_id) == Some(false)
+}
 
 /// Manages the lifecycle and state of orders with contingency handling.
 ///
@@ -289,11 +299,15 @@ impl OrderManager {
     /// Returns contingency actions for a fill using the cached order state.
     pub fn handle_order_filled(&mut self, filled: &OrderFilled) -> Vec<OrderManagerAction> {
         let Some(order) = self.cache.borrow().order_owned(&filled.client_order_id) else {
-            log::error!(
-                "Cannot handle `OrderFilled`: order for client_order_id: {} not found, {}",
-                filled.client_order_id,
-                filled
-            );
+            if !is_synthetic_leg_fill(filled, |instrument_id| {
+                self.cache.borrow().instrument(instrument_id).map(|instrument| instrument.is_spread())
+            }) {
+                log::error!(
+                    "Cannot handle `OrderFilled`: order for client_order_id: {} not found, {}",
+                    filled.client_order_id,
+                    filled
+                );
+            }
             return Vec::new();
         };
 

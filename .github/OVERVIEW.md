@@ -34,6 +34,8 @@ integration, scheduled checks, and publication.
 - [`cli-binaries.yml`](workflows/cli-binaries.yml): builds and publishes CLI archives for Linux,
   macOS, and Windows.
 - [`codeql-analysis.yml`](workflows/codeql-analysis.yml): runs CodeQL analysis for Python and Rust.
+- [`docker-test.yml`](workflows/docker-test.yml) builds the test image for Linux AMD64 and ARM64 on
+  `test-docker` and manual dispatch without publishing.
 - [`docker.yml`](workflows/docker.yml): builds, publishes, signs, and attests the multi-platform
   `nautilus_trader` and `jupyterlab` images.
 - [`nightly-merge.yml`](workflows/nightly-merge.yml): fast-forwards `nightly` to the latest

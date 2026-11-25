@@ -68,6 +68,66 @@ fn test_process_instrument(
 }
 
 #[rstest]
+#[case::registered(true)]
+#[case::unknown(false)]
+fn test_instrument_response_applies_registered_tick_scheme_or_reports_failure(
+    #[case] valid_scheme: bool,
+    audusd_sim: CurrencyPair,
+    data_engine: Rc<RefCell<DataEngine>>,
+) {
+    use nautilus_model::instruments::{FixedTickScheme, TickScheme, register_tick_scheme};
+
+    let tick_scheme_name = if valid_scheme {
+        let name = "instrument_response_spread_override_test";
+        register_tick_scheme(
+            name,
+            TickScheme::Fixed(FixedTickScheme::new(Price::from("0.05")).unwrap()),
+        )
+        .unwrap();
+        name
+    } else {
+        "unregistered_instrument_response_spread_override"
+    };
+    let instrument_id = audusd_sim.id();
+    let price_precision = audusd_sim.price_precision();
+    let correlation_id = UUID4::new();
+    let (handler, saver) =
+        msgbus::stubs::get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&correlation_id, handler);
+    let params = serde_json::from_value(json!({
+        "instrument_properties": {"tick_scheme_name": tick_scheme_name},
+    }))
+    .unwrap();
+    let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
+        correlation_id,
+        ClientId::test_default(),
+        instrument_id,
+        InstrumentAny::CurrencyPair(audusd_sim),
+        None,
+        None,
+        UnixNanos::default(),
+        Some(params),
+    )));
+    data_engine.borrow_mut().response(response);
+
+    let engine = data_engine.borrow();
+    let cache = engine.cache().borrow();
+    if valid_scheme {
+        let instrument = cache.instrument(&instrument_id).unwrap();
+        assert_eq!(instrument.tick_scheme(), Some(Ustr::from(tick_scheme_name)));
+        assert_eq!(instrument.next_bid_price(100.07, 0), Some(Price::new(100.05, price_precision)));
+        assert_eq!(instrument.next_ask_price(100.07, 0), Some(Price::new(100.10, price_precision)));
+    } else {
+        assert!(cache.instrument(&instrument_id).is_none());
+        let responses = saver.get_messages();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].correlation_id(), &correlation_id);
+        assert!(responses[0].completed());
+        assert!(responses[0].failure_reason().unwrap().contains("Invalid instrument tick scheme"));
+    }
+}
+
+#[rstest]
 #[case::owned(false)]
 #[case::borrowed(true)]
 fn test_process_instrument_status(

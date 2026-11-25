@@ -13,6 +13,10 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_model::instruments::tick_scheme_rule_from_name;
+
+use crate::aggregation::{SpreadPriceRounder, TickSchemePriceRounder};
+
 use super::{
     BAR_AGGREGATOR_PRIORITY, DataCommand, DataEngine, Debug, GENERIC_SPREAD_ID_SEPARATOR,
     Instrument, InstrumentAny, InstrumentId, Params, QuoteTick, Rc, RefCell, SpreadQuoteAggregator,
@@ -78,6 +82,10 @@ impl DataEngine {
             msgbus::publish_quote(topic, &quote);
         });
 
+        let rounder = instrument
+            .tick_scheme()
+            .and_then(|name| tick_scheme_rule_from_name(name.as_str()))
+            .map(|scheme| Box::new(TickSchemePriceRounder::new(scheme)) as Box<dyn SpreadPriceRounder>);
         let aggregator = Rc::new(RefCell::new(SpreadQuoteAggregator::new(
             instrument_id,
             &legs,
@@ -104,7 +112,7 @@ impl DataEngine {
                 .and_then(|params| params.get_u64("vega_pricing_timeout_seconds"))
                 .unwrap_or(60),
             None,
-            None,
+            rounder,
         )));
 
         let mut handlers = Vec::with_capacity(legs.len());

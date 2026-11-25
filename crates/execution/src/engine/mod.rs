@@ -3707,14 +3707,10 @@ impl ExecutionEngine {
     }
 
     fn is_leg_fill(&self, fill: &OrderFilled) -> bool {
-        if !fill.client_order_id.as_str().contains("-LEG-")
-            && !fill.venue_order_id.as_str().contains("-LEG-")
-        {
-            return false;
-        }
-
-        self.load_fill_instrument(&fill.instrument_id)
-            .is_some_and(|instrument| !instrument.is_spread())
+        crate::order_manager::manager::is_synthetic_leg_fill(fill, |instrument_id| {
+            self.load_fill_instrument(instrument_id)
+                .map(|instrument| instrument.is_spread())
+        })
     }
 
     fn determine_oms_type(&self, fill: &OrderFilled) -> OmsType {

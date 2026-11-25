@@ -650,6 +650,38 @@ fn test_handle_event_unhandled_events_return_no_actions(#[case] accepted: bool) 
 }
 
 #[rstest]
+fn test_handle_order_filled_ignores_missing_synthetic_leg_fill() {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), true);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    cache.borrow_mut().add_instrument(instrument.clone()).unwrap();
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-SPREAD"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100_000))
+        .build();
+    let mut filled = match TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(AccountId::from("SIM-001")),
+    ) {
+        OrderEventAny::Filled(event) => event,
+        event => panic!("expected OrderFilled, was {event:?}"),
+    };
+    filled.client_order_id = ClientOrderId::from("O-SPREAD-LEG-AUDUSD");
+    filled.venue_order_id = VenueOrderId::from("SIM-1-LEG-0");
+    assert!(manager.handle_order_filled(&filled).is_empty());
+}
+
+#[rstest]
 fn test_handle_order_filled_skips_missing_oco_contingent_order() {
     let (clock, cache) = create_test_components();
     let mut manager = OrderManager::new(clock, cache.clone(), true);

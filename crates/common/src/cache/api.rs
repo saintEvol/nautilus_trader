@@ -27,7 +27,8 @@ use nautilus_model::defi::{Pool, PoolProfiler};
 use nautilus_model::{
     accounts::AccountAny,
     data::{
-        Bar, BarType, FundingRateUpdate, GreeksData, IndexPriceUpdate, InstrumentClose,
+        Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
+        InstrumentClose,
         InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, option_chain::OptionGreeks,
     },
     enums::{AggregationSource, InstrumentClass, OmsType, OrderSide, PositionSide, PriceType},
@@ -1522,6 +1523,16 @@ impl<'a> CacheApi<'a> {
         self.cache()
             .funding_rate_at_index(instrument_id, index)
             .copied()
+    }
+
+    /// Returns the custom data at `index` for the `data_type`, starting with the newest insertion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache is already mutably borrowed.
+    #[must_use]
+    pub fn custom_data_at_index(&self, data_type: &DataType, index: usize) -> Option<CustomData> {
+        self.cache().custom_data_at_index(data_type, index).cloned()
     }
 
     /// Returns the most recently added instrument status update for the `instrument_id` (if found).

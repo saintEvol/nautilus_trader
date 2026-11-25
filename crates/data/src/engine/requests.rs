@@ -27,6 +27,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
+use ustr::Ustr;
 
 use super::time_range::TIME_RANGE_GENERATOR;
 
@@ -272,6 +273,31 @@ pub(super) fn response_params(resp: &DataResponse) -> Option<&Params> {
         DataResponse::OptionChainReferencePrice(resp) => resp.params.as_ref(),
         DataResponse::Bars(resp) => resp.params.as_ref(),
     }
+}
+
+pub(super) fn apply_instrument_tick_scheme(resp: &mut DataResponse) -> anyhow::Result<()> {
+    let tick_scheme = response_params(resp)
+        .and_then(|params| params.get("instrument_properties"))
+        .and_then(Value::as_object)
+        .and_then(|properties| {
+            properties.get("tick_scheme_name").or_else(|| properties.get("tick_scheme"))
+        })
+        .and_then(Value::as_str)
+        .map(Ustr::from);
+    let Some(tick_scheme) = tick_scheme else {
+        return Ok(());
+    };
+
+    match resp {
+        DataResponse::Instrument(response) => response.data.set_tick_scheme(Some(tick_scheme))?,
+        DataResponse::Instruments(response) => {
+            for instrument in &mut response.data {
+                instrument.set_tick_scheme(Some(tick_scheme))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(super) fn request_bar_aggregation_from_params(

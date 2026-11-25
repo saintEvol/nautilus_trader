@@ -86,7 +86,8 @@ use nautilus_core::{
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{
-        Bar, BarType, FundingRateUpdate, GreeksData, IndexPriceUpdate, InstrumentClose,
+        Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
+        InstrumentClose,
         InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
         option_chain::OptionGreeks,
     },
@@ -145,6 +146,7 @@ pub struct Cache {
     mark_prices: AHashMap<InstrumentId, BoundedVecDeque<MarkPriceUpdate>>,
     index_prices: AHashMap<InstrumentId, BoundedVecDeque<IndexPriceUpdate>>,
     funding_rates: AHashMap<InstrumentId, BoundedVecDeque<FundingRateUpdate>>,
+    custom_data: AHashMap<DataType, BoundedVecDeque<CustomData>>,
     instrument_statuses: AHashMap<InstrumentId, BoundedVecDeque<InstrumentStatus>>,
     bars: AHashMap<BarType, BoundedVecDeque<Bar>>,
     greeks: AHashMap<InstrumentId, GreeksData>,
@@ -184,6 +186,7 @@ impl Debug for Cache {
             .field("mark_prices", &self.mark_prices)
             .field("index_prices", &self.index_prices)
             .field("funding_rates", &self.funding_rates)
+            .field("custom_data", &self.custom_data)
             .field("instrument_statuses", &self.instrument_statuses)
             .field("instrument_closes", &self.instrument_closes)
             .field("bars", &self.bars)
@@ -259,6 +262,7 @@ impl Cache {
             mark_prices: AHashMap::new(),
             index_prices: AHashMap::new(),
             funding_rates: AHashMap::new(),
+            custom_data: AHashMap::new(),
             instrument_statuses: AHashMap::new(),
             bars: AHashMap::new(),
             greeks: AHashMap::new(),
@@ -2422,6 +2426,7 @@ impl Cache {
         self.mark_prices.clear();
         self.index_prices.clear();
         self.funding_rates.clear();
+        self.custom_data.clear();
         self.instrument_statuses.clear();
         self.instrument_closes.clear();
         self.bars.clear();
@@ -2690,6 +2695,30 @@ impl Cache {
         }
 
         self.instrument_closes.insert(close.instrument_id, close);
+        Ok(())
+    }
+
+    /// Adds custom data to the bounded history for its canonical topic.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    pub fn add_custom_data(&mut self, data: CustomData) -> anyhow::Result<()> {
+        if self.config.save_market_data
+            && let Some(database) = &mut self.database
+        {
+            handle_persistence_result(
+                format_args!("persist custom data {}", data.data_type.topic()),
+                database.add_custom_data(&data),
+            )?;
+        }
+
+        self.custom_data
+            .entry(data.data_type.clone())
+            .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity))
+            .push_front(data);
         Ok(())
     }
 
@@ -7229,6 +7258,27 @@ impl Cache {
         self.funding_rates
             .get(instrument_id)
             .and_then(|funding_rates| funding_rates.get(index))
+    }
+
+    /// Returns the custom data history for the `data_type`, most recent insertion first.
+    #[must_use]
+    pub fn custom_data_history(&self, data_type: &DataType) -> Vec<CustomData> {
+        self.custom_data
+            .get(data_type)
+            .map(|history| history.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns the most recently added custom data for the `data_type`.
+    #[must_use]
+    pub fn custom_data(&self, data_type: &DataType) -> Option<&CustomData> {
+        self.custom_data_at_index(data_type, 0)
+    }
+
+    /// Returns the custom data at `index` for the `data_type`, starting with the newest insertion.
+    #[must_use]
+    pub fn custom_data_at_index(&self, data_type: &DataType, index: usize) -> Option<&CustomData> {
+        self.custom_data.get(data_type).and_then(|history| history.get(index))
     }
 
     /// Returns the most recently added instrument status for the `instrument_id`, or `None` if absent.

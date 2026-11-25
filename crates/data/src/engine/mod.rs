@@ -135,7 +135,8 @@ use option_chain::{
 };
 use requests::{
     ContinuousFutureRequest, ContinuousFutureRequestState, ContinuousFutureSegment,
-    ContinuousFutureSource, RequestBarAggregation, continuous_future_request_from_bars,
+    ContinuousFutureSource, RequestBarAggregation, apply_instrument_tick_scheme,
+    continuous_future_request_from_bars,
     continuous_future_subscription_from_bars, has_continuous_future_params,
     request_bar_aggregation_from_params, request_params, response_params,
 };
@@ -1938,6 +1939,17 @@ impl DataEngine {
     }
 
     fn process_response_envelope(&mut self, mut envelope: DataResponseEnvelope) {
+        if let Some(response) = envelope.response_mut()
+            && let Err(e) = apply_instrument_tick_scheme(response)
+        {
+            let request_id = *envelope.correlation_id();
+            log::error!("Invalid instrument tick scheme in data request {request_id}: {e}");
+            envelope = DataResponseEnvelope::terminal(
+                request_id,
+                Some(format!("Invalid instrument tick scheme: {e}")),
+            );
+        }
+
         let accepted = match envelope.response() {
             Some(DataResponse::Instrument(response)) => self.cache_instrument(&response.data),
             Some(DataResponse::Instruments(response)) => {

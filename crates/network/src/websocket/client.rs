@@ -900,6 +900,19 @@ impl WebSocketClientInner {
             client_handshake_with_headers(&mut stream, &target.host_header, &target.path, headers)
                 .await?;
 
+        use crate::transport::sockudo_deflate;
+        if let Some(deflate) =
+            sockudo_deflate::negotiated_config(headers, handshake.extensions.as_deref())?
+        {
+            let transport = sockudo_deflate::compressed_transport(
+                stream,
+                sockudo_protocol_config(&limits),
+                deflate,
+                handshake.leftover,
+            );
+            return Ok(transport.split());
+        }
+
         // Reading the HTTP 101 may also read the first WebSocket frame prefix;
         // replay it only when present so the ordinary path stays unwrapped.
         let stream = match handshake.leftover {
@@ -4002,6 +4015,9 @@ impl Drop for WebSocketClient {
         self.controller_lifecycle.close_and_abort();
     }
 }
+
+#[cfg(all(test, feature = "transport-sockudo"))]
+mod deflate_tests;
 
 #[cfg(test)]
 #[cfg(not(feature = "turmoil"))]

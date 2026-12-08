@@ -87,7 +87,7 @@ webpki-roots = { workspace = true }
 madsim = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
-sockudo-ws = { workspace = true, optional = true }
+sockudo-ws = { workspace = true, optional = true, features = ["permessage-deflate"] }
 turmoil = { workspace = true, optional = true }
 
 [dev-dependencies]

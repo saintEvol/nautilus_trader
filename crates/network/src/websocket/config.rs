@@ -292,6 +292,24 @@ impl<S: web_socket_config_builder::IsComplete> WebSocketConfigBuilder<S> {
 }
 
 impl WebSocketConfig {
+    /// Offers RFC 7692 compression on Sockudo connections.
+    pub fn enable_permessage_deflate(&mut self) {
+        #[cfg(feature = "transport-sockudo")]
+        {
+            use crate::transport::sockudo_deflate::{EXTENSIONS_HEADER, OFFER};
+
+            if self.backend == TransportBackend::Sockudo
+                && !self
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(EXTENSIONS_HEADER))
+            {
+                self.headers
+                    .push((EXTENSIONS_HEADER.to_owned(), OFFER.to_owned()));
+            }
+        }
+    }
+
     /// Checks whether all WebSocket settings are valid.
     ///
     /// # Errors

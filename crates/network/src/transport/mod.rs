@@ -35,6 +35,8 @@ pub mod tungstenite;
 
 #[cfg(feature = "transport-sockudo")]
 pub mod sockudo;
+#[cfg(feature = "transport-sockudo")]
+pub(crate) mod sockudo_deflate;
 
 pub use error::TransportError;
 pub use message::{CloseFrame, Message};

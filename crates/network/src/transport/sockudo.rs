@@ -47,6 +47,7 @@ use tokio_util::sync::ReusableBoxFuture;
 use super::{
     error::{TransportError, retryable_status},
     message::{CloseFrame, Message},
+    sockudo_deflate::{self, EXTENSIONS_HEADER, OFFER},
     stream::WsTransport,
 };
 
@@ -86,8 +87,24 @@ where
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let key = handshake::generate_key();
-    let request =
-        handshake::build_request_with_headers(host, path, &key, None, None, Some(extra_headers))?;
+    let offers_deflate = extra_headers
+        .iter()
+        .any(|(name, value)| sockudo_deflate::is_offer(name, value));
+    let custom_headers = offers_deflate.then(|| {
+        extra_headers
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case(EXTENSIONS_HEADER))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let request = handshake::build_request_with_headers(
+        host,
+        path,
+        &key,
+        None,
+        offers_deflate.then_some(OFFER),
+        Some(custom_headers.as_deref().unwrap_or(extra_headers)),
+    )?;
 
     stream
         .write_all(&request)
@@ -200,7 +217,17 @@ fn log_handshake_response(host: &str, err: &SockudoError, buf: &BytesMut, status
 }
 
 pub(crate) fn validate_extra_headers(headers: &[(String, String)]) -> Result<(), SockudoError> {
+    let mut offered_deflate = false;
     for (name, value) in headers {
+        if sockudo_deflate::is_offer(name, value) {
+            if offered_deflate {
+                return Err(SockudoError::InvalidHttp(
+                    "duplicate permessage-deflate offer",
+                ));
+            }
+            offered_deflate = true;
+            continue;
+        }
         validate_extra_header(name, value)?;
     }
 

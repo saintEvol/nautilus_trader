@@ -620,7 +620,7 @@ impl BinanceFuturesWebSocketClient {
             ));
         }
 
-        let config = WebSocketConfig {
+        let mut config = WebSocketConfig {
             url: self.url.expose_secret().to_owned(),
             headers,
             heartbeat_interval_secs: self.heartbeat,
@@ -642,6 +642,9 @@ impl BinanceFuturesWebSocketClient {
             max_message_size_bytes: None,
             max_frame_size_bytes: None,
         };
+        if self.credential.is_none() {
+            config.enable_permessage_deflate();
+        }
 
         let keyed_quotas = vec![(
             BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION[0].to_string(),

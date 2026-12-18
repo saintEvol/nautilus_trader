@@ -3833,13 +3833,21 @@ impl ExecutionManager {
         venue_reports: &[PositionStatusReport],
     ) -> Option<Vec<OrderEventAny>> {
         let (instrument_id, account_id) = key;
-        if wallet_only_position(&instrument_id) {
-            return None;
-        }
-
         let comparison = self.position_quantity_comparison(key, venue_reports);
         let tolerance = self.position_reconciliation_tolerance(account_id);
         let quantities_match = comparison.quantities_match(tolerance);
+        if wallet_only_position(&instrument_id) {
+            // The wallet cannot say which strategy holds the difference, so
+            // nothing is corrected; the operator still has to see it.
+            if !quantities_match {
+                log::warn!(
+                    "Wallet position for {instrument_id} is {} but the strategies hold {}; not corrected because wallet balances cannot be attributed to a strategy",
+                    comparison.venue_signed_qty,
+                    comparison.cached_signed_qty,
+                );
+            }
+            return None;
+        }
         let report_shape = comparison.report_shape();
         let PositionQuantityComparison {
             cached_positions,

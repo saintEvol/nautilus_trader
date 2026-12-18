@@ -227,210 +227,34 @@ impl EoaTxSender {
     }
 }
 
-/// legacy (type-0) EIP-155 签名：RLP(nonce, gasPrice, gasLimit, to,
-/// value, data, chainId, 0, 0) → keccak → secp256k1 → raw + hash。
-/// 手写 RLP（依赖面最小——alloy 的 builder 面面向 provider 全家桶）。
+/// legacy (type-0) EIP-155 签名，编码用 alloy 的标准 TxLegacy（任意长度
+/// calldata；持仓操作的数据至少 68 字节）。
 fn sign_legacy(signer: &PrivateKeySigner, tx: &EthTxEnvelope) -> Result<(Vec<u8>, B256), String> {
+    use alloy::consensus::SignableTransaction as _;
     use alloy::signers::SignerSync;
 
-    fn rlp_uint(out: &mut Vec<u8>, v: U256) {
-        let bytes = v.to_be_bytes::<32>();
-        let first_nonzero = bytes.iter().position(|b| *b != 0).unwrap_or(31);
-        let trimmed = &bytes[first_nonzero..];
-        if trimmed.is_empty() || trimmed[0] == 0 {
-            out.push(0x80);
-        } else if trimmed.len() == 1 && trimmed[0] < 0x80 {
-            out.push(trimmed[0]);
+    let narrow = |name: &str, value: U256| {
+        u64::try_from(value).map_err(|_| format!("tx {name} exceeds u64"))
+    };
+    let legacy = alloy::consensus::TxLegacy {
+        chain_id: Some(tx.chain_id),
+        nonce: narrow("nonce", tx.nonce)?,
+        gas_price: u128::try_from(tx.gas_price).map_err(|_| "tx gas price exceeds u128")?,
+        gas_limit: narrow("gas limit", tx.gas_limit)?,
+        to: if tx.to == Address::ZERO {
+            alloy_primitives::TxKind::Create
         } else {
-            out.push(0x80 + trimmed.len() as u8);
-            out.extend_from_slice(trimmed);
-        }
-    }
-
-    fn rlp_bytes(out: &mut Vec<u8>, data: &[u8]) {
-        if data.is_empty() {
-            out.push(0x80);
-        } else if data.len() == 1 && data[0] < 0x80 {
-            out.push(data[0]);
-        } else {
-            out.push(0x80 + data.len() as u8);
-            out.extend_from_slice(data);
-        }
-    }
-
-    fn rlp_list(out: &mut Vec<u8>, payload: &[u8]) {
-        if payload.len() <= 55 {
-            out.push(0xc0 + payload.len() as u8);
-        } else {
-            let len_bytes = payload.len().to_be_bytes();
-            let first = len_bytes.iter().position(|b| *b != 0).unwrap_or(7);
-            let trimmed = &len_bytes[first..];
-            out.push(0xf7 + trimmed.len() as u8);
-            out.extend_from_slice(trimmed);
-        }
-        out.extend_from_slice(payload);
-    }
-
-    // EIP-155 结构：签名交易 = [nonce, gasPrice, gasLimit, to, value, data,
-    // v, r, s]；未签名摘要 payload = 同前六字段 + [chainId, 0, 0]（占位 r/s）。
-    // 签名后 (v, r, s) **替换**占位三词——不是追加（golden 对照锚死）。
-    let mut base = Vec::with_capacity(128 + tx.data.len());
-    rlp_uint(&mut base, tx.nonce);
-    rlp_uint(&mut base, tx.gas_price);
-    rlp_uint(&mut base, tx.gas_limit);
-    if tx.to == Address::ZERO {
-        base.push(0x80);
-    } else {
-        base.push(0x80 + 20);
-        base.extend_from_slice(tx.to.as_slice());
-    }
-    rlp_uint(&mut base, tx.value);
-    rlp_bytes(&mut base, &tx.data);
-
-    let mut unsigned_payload = base.clone();
-    rlp_uint(&mut unsigned_payload, U256::from(tx.chain_id));
-    rlp_uint(&mut unsigned_payload, U256::ZERO);
-    rlp_uint(&mut unsigned_payload, U256::ZERO);
-    let mut unsigned = Vec::with_capacity(unsigned_payload.len() + 4);
-    rlp_list(&mut unsigned, &unsigned_payload);
-    let digest = alloy_primitives::keccak256(&unsigned);
+            alloy_primitives::TxKind::Call(tx.to)
+        },
+        value: tx.value,
+        input: tx.data.clone().into(),
+    };
     let signature = signer
-        .sign_hash_sync(&digest)
+        .sign_hash_sync(&legacy.signature_hash())
         .map_err(|e| format!("tx signing: {e}"))?;
-    let sig_bytes = signature.as_bytes();
-    // EIP-155 v = chainId*2 + 35 + parity（u64 全程，不做 u8 收窄——chainId
-    // ≥111 时 147+ 会被截断产错签）。经 rlp_uint 编码：v ≥ 0x80 时 RLP 要求
-    // 0x81 前缀两字节形态（BSC chain 56 → v=147/148 恒在此区间）。
-    let v = tx.chain_id * 2 + 35 + u64::from(signature.v());
-
-    // signed payload: 前六字段 + v(chainId*2+35+parity) + r + s（替换占位）。
-    let mut signed_payload = base;
-    rlp_uint(&mut signed_payload, U256::from(v));
-    let r_bytes: [u8; 32] = sig_bytes[..32].try_into().expect("r");
-    let s_bytes: [u8; 32] = sig_bytes[32..64].try_into().expect("s");
-    let r = U256::from_be_bytes(r_bytes);
-    let s = U256::from_be_bytes(s_bytes);
-    rlp_uint(&mut signed_payload, r);
-    rlp_uint(&mut signed_payload, s);
-    let mut raw = Vec::with_capacity(signed_payload.len() + 4);
-    rlp_list(&mut raw, &signed_payload);
+    let envelope = alloy::consensus::TxEnvelope::Legacy(legacy.into_signed(signature));
+    let mut raw = Vec::new();
+    alloy::rlp::Encodable::encode(&envelope, &mut raw);
     let tx_hash = alloy_primitives::keccak256(&raw);
     Ok((raw, tx_hash))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_signer() -> PrivateKeySigner {
-        <PrivateKeySigner as std::str::FromStr>::from_str(
-            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        )
-        .unwrap()
-    }
-
-    /// EIP-155 golden：手写 RLP 与 alloy_consensus 官方 TxLegacy 签名编码
-    /// **逐字节对照**（同一签名者 + RFC-6979 确定性签名 → 两编码器产物必须
-    /// 全等）。v ≥ 0x80 的两字节 RLP 形态（BSC chain 56 → v=147/148）在此锚
-    /// 死——单字节 push(v) 的错编在此红。
-    #[test]
-    fn legacy_signing_matches_alloy_consensus_encoding() {
-        use alloy::signers::SignerSync;
-
-        let signer = test_signer();
-        let tx = EthTxEnvelope {
-            nonce: U256::from(7),
-            gas_price: U256::from(5_000_000_000u64),
-            gas_limit: U256::from(200_000),
-            to: "0x22DA1810B194ca018378464a58f6Ac2B10C9d244"
-                .parse()
-                .unwrap(),
-            value: U256::ZERO,
-            data: vec![0xde, 0xad, 0xbe, 0xef],
-            chain_id: 56,
-        };
-        let (raw, hash) = sign_legacy(&signer, &tx).unwrap();
-
-        let legacy = alloy::consensus::TxLegacy {
-            chain_id: Some(56),
-            nonce: 7,
-            gas_price: 5_000_000_000,
-            gas_limit: 200_000,
-            to: alloy_primitives::TxKind::Call(
-                "0x22DA1810B194ca018378464a58f6Ac2B10C9d244"
-                    .parse()
-                    .unwrap(),
-            ),
-            value: U256::ZERO,
-            input: vec![0xde, 0xad, 0xbe, 0xef].into(),
-        };
-        let digest = {
-            use alloy::consensus::SignableTransaction as _;
-            legacy.signature_hash()
-        };
-        let sig = signer.sign_hash_sync(&digest).unwrap();
-        let signed = {
-            use alloy::consensus::SignableTransaction as _;
-            legacy.into_signed(sig)
-        };
-        // wire 形态是 envelope（Signed 本身不实现 Encodable）。
-        let envelope = alloy::consensus::TxEnvelope::Legacy(signed);
-        let mut official = Vec::new();
-        alloy::rlp::Encodable::encode(&envelope, &mut official);
-
-        assert_eq!(raw, official, "raw 与 alloy_consensus 编码逐字节一致");
-        assert_eq!(hash.as_slice(), &alloy_primitives::keccak256(&official)[..]);
-        // 确定性（RFC-6979）：同输入同输出。
-        let (raw2, hash2) = sign_legacy(&signer, &tx).unwrap();
-        assert_eq!(raw, raw2);
-        assert_eq!(hash, hash2);
-    }
-
-    /// 大 chain_id 不截断：v = chainId*2+35+parity 以 U256 编码——chain
-    /// 31337（anvil）v=67710/67711 ≥ 0x80 两字节形态；极端 chain_id（如
-    /// 133713371337）也不溢出（B2 锚）。
-    #[test]
-    fn large_chain_id_v_is_not_truncated() {
-        use alloy::signers::SignerSync;
-
-        let signer = test_signer();
-        for chain_id in [31_337u64, 1_337_133_713_337] {
-            let tx = EthTxEnvelope {
-                nonce: U256::ZERO,
-                gas_price: U256::from(1_000_000_000u64),
-                gas_limit: U256::from(21_000),
-                to: "0x22DA1810B194ca018378464a58f6Ac2B10C9d244"
-                    .parse()
-                    .unwrap(),
-                value: U256::ZERO,
-                data: Vec::new(),
-                chain_id,
-            };
-            let (raw, _hash) = sign_legacy(&signer, &tx).unwrap();
-            let legacy = alloy::consensus::TxLegacy {
-                chain_id: Some(chain_id),
-                nonce: 0,
-                gas_price: 1_000_000_000,
-                gas_limit: 21_000,
-                to: alloy_primitives::TxKind::Call(
-                    "0x22DA1810B194ca018378464a58f6Ac2B10C9d244"
-                        .parse()
-                        .unwrap(),
-                ),
-                value: U256::ZERO,
-                input: Vec::<u8>::new().into(),
-            };
-            let sig = {
-                use alloy::consensus::SignableTransaction as _;
-                signer.sign_hash_sync(&legacy.signature_hash()).unwrap()
-            };
-            let mut official = Vec::new();
-            let envelope = {
-                use alloy::consensus::SignableTransaction as _;
-                alloy::consensus::TxEnvelope::Legacy(legacy.into_signed(sig))
-            };
-            alloy::rlp::Encodable::encode(&envelope, &mut official);
-            assert_eq!(raw, official, "chain {chain_id} 编码与官方一致（v 不截断）");
-        }
-    }
 }

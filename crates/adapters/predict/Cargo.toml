@@ -55,7 +55,7 @@ nautilus-system = { workspace = true, optional = true }
 alloy-primitives = { workspace = true }
 indexmap.workspace = true
 alloy-sol-types = { workspace = true }
-alloy = { workspace = true, features = ["sol-types", "signer-local"] }
+alloy = { workspace = true, features = ["consensus", "rlp", "sol-types", "signer-local"] }
 base64 = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -79,8 +79,6 @@ pyo3-stub-gen = { workspace = true, optional = true }
 [dev-dependencies]
 rstest = { workspace = true }
 futures-util = { workspace = true }
-# EIP-155 golden 对照（tx_sender 手写 RLP vs 官方编码——仅测试面）。
-alloy = { workspace = true, features = ["consensus", "rlp", "signer-local"] }
 nautilus-model = { workspace = true, features = ["test-support"] }
 tokio-tungstenite = { workspace = true }
 

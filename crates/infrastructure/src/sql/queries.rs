@@ -1666,6 +1666,11 @@ impl DatabaseQueries {
 
         let mut transaction = pool.begin().await?;
 
+        // A lost response must not cause a replayed opening fill to erase
+        // later fills from the same netting cycle.
+        if Self::position_event_exists(&mut transaction, event).await? {
+            return Ok(());
+        }
         // Position IDs are only unique per trader (NETTING IDs are `{instrument_id}-{strategy_id}`),
         // so the replaced event log is the fill trader's alone
         sqlx::query(r#"DELETE FROM "position_event" WHERE position_id = $1 AND trader_id = $2"#)
@@ -1689,28 +1694,52 @@ impl DatabaseQueries {
     ///
     /// Returns an error if the fill is invalid or if the SQL operations fail.
     pub async fn update_position(pool: &PgPool, event: &OrderFilled) -> anyhow::Result<()> {
-        let mut transaction = pool.begin().await?;
-
-        Self::insert_position_event(&mut transaction, event).await?;
-        transaction
-            .commit()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to commit transaction: {e}"))
+        Self::add_position_event(pool, event).await
     }
 
-    /// Appends an `OrderFilled` event to the position event log via the provided `pool`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the SQL INSERT operation fails.
+    /// Serialize opening and subsequent fills on the native database, including
+    /// retries which can overlap the original commit after a network timeout.
+    async fn position_event_exists(
+        tx: &mut Transaction<'_, Postgres>,
+        event: &OrderFilled,
+    ) -> anyhow::Result<bool> {
+        let id = Self::event_position_id(event)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("position:{}:{id}", event.trader_id))
+            .execute(&mut **tx)
+            .await?;
+        let found = sqlx::query_as::<_, OrderFilledRow>(
+            "SELECT * FROM position_event WHERE trader_id=$1 AND position_id=$2 AND id=$3",
+        )
+        .bind(event.trader_id.to_string())
+        .bind(id.to_string())
+        .bind(event.event_id.to_string())
+        .fetch_all(&mut **tx)
+        .await?;
+        for existing in &found {
+            Self::same_fill(event, &existing.0)?;
+        }
+        Ok(!found.is_empty())
+    }
+
+    // Native event PartialEq compares identities. Retries must also agree
+    // on the transaction, quantity, price, fees and remaining event fields.
+    fn same_fill(a: &OrderFilled, b: &OrderFilled) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            serde_json::to_value(a)? == serde_json::to_value(b)?,
+            "Conflicting native position event {}",
+            a.event_id
+        );
+        Ok(())
+    }
+
     pub async fn add_position_event(pool: &PgPool, event: &OrderFilled) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
-
-        Self::insert_position_event(&mut transaction, event).await?;
-        transaction
-            .commit()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to commit transaction: {e}"))
+        if !Self::position_event_exists(&mut transaction, event).await? {
+            Self::insert_position_event(&mut transaction, event).await?;
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads all fill events for a `position_id` via the provided `pool`.
@@ -1723,7 +1752,7 @@ impl DatabaseQueries {
         position_id: &PositionId,
         trader_id: &TraderId,
     ) -> anyhow::Result<Vec<OrderFilled>> {
-        sqlx::query_as::<_, OrderFilledRow>(
+        let rows = sqlx::query_as::<_, OrderFilledRow>(
             r#"
             SELECT *
             FROM "position_event"
@@ -1735,8 +1764,20 @@ impl DatabaseQueries {
         .bind(trader_id.to_string())
         .fetch_all(pool)
         .await
-        .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load position events: {e}"))
+        .map_err(|e| anyhow::anyhow!("Failed to load position events: {e}"))?;
+        // Keep old physical receipts intact. Coalesce only identical event
+        // replays; distinct events with the same trade ID still fail validation.
+        let mut seen = std::collections::HashMap::new();
+        let mut events = Vec::with_capacity(rows.len());
+        for OrderFilledRow(event) in rows {
+            if let Some(&idx) = seen.get(&event.event_id) {
+                Self::same_fill(&events[idx], &event)?;
+            } else {
+                seen.insert(event.event_id, events.len());
+                events.push(event);
+            }
+        }
+        Ok(events)
     }
 
     /// Loads and replays a complete `Position` for a `position_id` via the provided `pool`.
@@ -1820,7 +1861,7 @@ impl DatabaseQueries {
             match Self::load_position(pool, &id, trader_id).await {
                 Ok(Some(position)) => positions.push(position),
                 Ok(None) => log::error!("Position not found: {id}"),
-                Err(e) => log::error!("Failed to load position {id}: {e}"),
+                Err(e) => anyhow::bail!("Failed to load position {id}: {e}"),
             }
         }
 

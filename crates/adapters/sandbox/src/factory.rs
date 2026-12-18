@@ -58,6 +58,22 @@ impl SandboxExecutionClientFactory {
         Self
     }
 
+    /// A live gateway can know a market is halted without a strategy
+    /// subscribing to status messages. Check at matching time, including
+    /// buffered ticks and orders restored from the cache.
+    #[must_use]
+    pub fn with_market_filter(
+        self,
+        filter: impl Fn(nautilus_model::identifiers::InstrumentId, nautilus_core::UnixNanos) -> bool
+        + 'static,
+        fee_model_factory: Option<fn() -> FeeModelHandle>,
+    ) -> impl SimulatedExecutionClientFactory + Clone {
+        ConfiguredSandboxExecutionClientFactory {
+            market_filter: Some(Rc::new(filter)),
+            fee_model_factory,
+        }
+    }
+
     /// Returns a factory using the runtime fee model factory, overriding `config.fee_model`.
     ///
     /// The function is called once per client and should return a fresh model
@@ -68,6 +84,7 @@ impl SandboxExecutionClientFactory {
         factory: fn() -> FeeModelHandle,
     ) -> impl SimulatedExecutionClientFactory + Clone {
         ConfiguredSandboxExecutionClientFactory {
+            market_filter: None,
             fee_model_factory: Some(factory),
         }
     }
@@ -82,6 +99,7 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
         cache: Rc<RefCell<Cache>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         ConfiguredSandboxExecutionClientFactory {
+            market_filter: None,
             fee_model_factory: None,
         }
         .create(trader_id, name, config, cache)
@@ -96,9 +114,19 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ConfiguredSandboxExecutionClientFactory {
+    market_filter: Option<crate::execution::MarketFilter>,
     fee_model_factory: Option<fn() -> FeeModelHandle>,
+}
+
+impl std::fmt::Debug for ConfiguredSandboxExecutionClientFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfiguredSandboxExecutionClientFactory")
+            .field("market_filter", &self.market_filter.is_some())
+            .field("fee_model_factory", &self.fee_model_factory.is_some())
+            .finish()
+    }
 }
 
 impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory {
@@ -143,6 +171,7 @@ impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory
             )?,
             None => SandboxExecutionClient::new(core, sandbox_config, clock, cache)?,
         };
+        client.set_market_filter(self.market_filter.clone());
         Ok(Box::new(client))
     }
 

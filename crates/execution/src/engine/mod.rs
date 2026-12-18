@@ -131,6 +131,7 @@ pub struct ExecutionEngine {
     /// Optional dispatch-layer observer for execution reconstruction: fires once
     /// for every engine-bound trading command regardless of ingress path (channel
     /// root, deferred child, or direct msgbus call).
+    command_guard: std::sync::OnceLock<Box<dyn Fn(&TradingCommand, &[ClientOrderId])->anyhow::Result<()> + Send + Sync>>,
     command_observer: std::sync::OnceLock<std::sync::Arc<dyn nautilus_common::live::observe::DispatchObserver>>,
     cache: Rc<RefCell<Cache>>,
     clients: IndexMap<ClientId, ExecutionClientAdapter>,
@@ -194,6 +195,7 @@ impl ExecutionEngine {
 
         Self {
             clock: clock.clone(),
+            command_guard: std::sync::OnceLock::new(),
             command_observer: std::sync::OnceLock::new(),
             cache,
             clients: IndexMap::new(),
@@ -2150,6 +2152,56 @@ impl ExecutionEngine {
         let _ = self.command_observer.set(observer);
     }
 
+    /// Install the host journal once. Validation and routing precede this hook.
+    pub fn set_command_guard(&self, guard: impl Fn(&TradingCommand, &[ClientOrderId])->anyhow::Result<()> + Send + Sync + 'static)
+        -> anyhow::Result<()> {
+        self.command_guard.set(Box::new(guard)).map_err(|_|anyhow::anyhow!("command guard already installed"))
+    }
+
+    fn cancel_all_targets(&self,cmd:&CancelAllOrders,client:Option<ClientId>,account:Option<AccountId>)->Vec<ClientOrderId>{
+        let cache=self.cache.borrow();
+        let id=Some(&cmd.instrument_id);
+        let side=cmd.order_side;
+        let mut targets=Vec::new();
+        for order in cache.orders_open_refs(None,id,None,None,side).into_iter()
+            .chain(cache.orders_inflight_refs(None,id,None,None,side))
+            .chain(cache.orders_active_local_refs(None,id,None,None,side))
+            .chain(cache.orders_emulated_refs(None,id,None,None,side)) {
+            if order.trader_id()!=cmd.trader_id || account.is_some_and(|a|order.account_id().is_some_and(|bound|bound!=a)) {continue;}
+            let owner=cache.client_id(&order.client_order_id()).copied();
+            if owner.is_some_and(|actual|client.is_some_and(|selected|actual!=selected))
+                || (owner.is_none() && cmd.client_id.is_some() && order.account_id()!=account) {continue;}
+            targets.push(order.client_order_id());
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
+    fn before_send(&self, command: impl FnOnce() -> TradingCommand) -> bool {
+        if self.command_guard.get().is_none(){return true;}
+        let command=command();
+        let targets=match &command {
+            TradingCommand::CancelAllOrders(cmd)=>self.cancel_all_targets(cmd,cmd.client_id,None),
+            _=>Vec::new(),
+        };
+        self.guard_dispatch(command, &targets)
+    }
+
+    fn guard_dispatch(&self, command: TradingCommand, targets: &[ClientOrderId]) -> bool {
+        let Some(guard) = self.command_guard.get() else {
+            return true;
+        };
+        match guard(&command, targets) {
+            Ok(()) => true,
+            Err(error) => {
+                log::error!("Command refused before dispatch: {error}");
+                self.deny_command(command, error.to_string());
+                false
+            }
+        }
+    }
+
     /// Processes an order event, updating internal state and routing as needed.
     ///
     /// # Replayed Fills
@@ -2306,6 +2358,7 @@ impl ExecutionEngine {
             && self.external_clients.contains(&cid)
         {
             let topic = format!("commands.trading.{cid}");
+            if !self.before_send(|| command.clone()) { return; }
             msgbus::publish_any(topic.into(), &command);
 
             // The external client now owns the submitted orders, exactly like a registered client
@@ -2363,7 +2416,10 @@ impl ExecutionEngine {
             routing_context,
         }
         .to_string();
+        self.deny_command(command, reason);
+    }
 
+    fn deny_command(&self, command: TradingCommand, reason: String) {
         match command {
             TradingCommand::SubmitOrder(cmd) => {
                 let order = self
@@ -2391,6 +2447,42 @@ impl ExecutionEngine {
                 for modify in &cmd.modifies {
                     self.deny_modify_command(modify, &reason);
                 }
+            }
+            TradingCommand::CancelAllOrders(cmd) => {
+                // Rejection is local. Never claim a venue cancellation or alter
+                // orders which have not entered the pending-cancel state.
+                let pending: Vec<_> = self
+                    .cache
+                    .borrow()
+                    .orders_open_refs(
+                        None,
+                        Some(&cmd.instrument_id),
+                        Some(&cmd.strategy_id),
+                        None,
+                        cmd.order_side,
+                    )
+                    .iter()
+                    .filter(|order| order.trader_id() == cmd.trader_id && order.is_pending_cancel())
+                    .map(|order| (order.client_order_id(), order.venue_order_id()))
+                    .collect();
+                for (id, venue) in pending {
+                    self.deny_cancel_command(
+                        &CancelOrder::new(
+                            cmd.trader_id,
+                            cmd.client_id,
+                            cmd.strategy_id,
+                            cmd.instrument_id,
+                            id,
+                            venue,
+                            cmd.command_id,
+                            cmd.ts_init,
+                            cmd.params.clone(),
+                            cmd.correlation_id,
+                        ),
+                        &reason,
+                    );
+                }
+                log::error!("Cancel-all {} was not dispatched: {reason}", cmd.command_id);
             }
             TradingCommand::CancelOrder(cmd) => self.deny_cancel_command(&cmd, &reason),
             TradingCommand::CancelOrders(cmd) => {
@@ -2691,6 +2783,7 @@ impl ExecutionEngine {
             return;
         }
 
+        if !self.before_send(|| TradingCommand::SubmitOrder(cmd.clone())) { return; }
         if self.config.manage_own_order_books && should_handle_own_book_order(&order) {
             let mut own_book = self.get_or_init_own_order_book(&order.instrument_id());
             own_book.add(order.to_own_book_order());
@@ -2855,6 +2948,7 @@ impl ExecutionEngine {
             return;
         }
 
+        if !self.before_send(|| TradingCommand::SubmitOrderList(cmd.clone())) { return; }
         if self.config.manage_own_order_books {
             for order in &orders {
                 if should_handle_own_book_order(order) {
@@ -2933,6 +3027,7 @@ impl ExecutionEngine {
         );
 
         let command_id = cmd.command_id;
+        if !self.before_send(|| TradingCommand::ModifyOrder(cmd.clone())) { return; }
         if client.modify_order(cmd).is_err() {
             log::error!(
                 "Error modifying order: client {}, command {command_id}",
@@ -2943,6 +3038,7 @@ impl ExecutionEngine {
 
     fn handle_batch_modify_orders(&self, client: &dyn ExecutionClient, cmd: BatchModifyOrders) {
         let command_id = cmd.command_id;
+        if !self.before_send(|| TradingCommand::ModifyOrders(cmd.clone())) { return; }
         if client.batch_modify_orders(cmd).is_err() {
             log::error!(
                 "Error batch modifying orders: client {}, command {command_id}",
@@ -2963,6 +3059,7 @@ impl ExecutionEngine {
         );
 
         let command_id = cmd.command_id;
+        if !self.before_send(|| TradingCommand::CancelOrder(cmd.clone())) { return; }
         if client.cancel_order(cmd).is_err() {
             log::error!(
                 "Error canceling order: client {}, command {command_id}",
@@ -2974,7 +3071,15 @@ impl ExecutionEngine {
     fn handle_cancel_all_orders(&self, client: &dyn ExecutionClient, command: &CancelAllOrders) {
         let client_id = client.client_id();
         let account_id = client.account_id();
-        let algorithm_commands = self.plan_cancel_all_orders(command, client_id, account_id);
+        // The child IDs are minted per dispatch. Persist and deduplicate the
+        // original request before making claims or dispatching any children.
+        let targets = self.cancel_all_targets(command, Some(client_id), Some(account_id));
+        if self.command_guard.get().is_some()
+            && !self.guard_dispatch(TradingCommand::CancelAllOrders(command.clone()), &targets)
+        {
+            return;
+        }
+        let algorithm_commands = self.plan_cancel_all_orders(command, client_id, &targets);
         let venue_command = Self::create_cancel_all_child(command, client_id);
         let emulator_command = Self::create_cancel_all_child(command, client_id);
         let side_str = command
@@ -3010,44 +3115,26 @@ impl ExecutionEngine {
         &self,
         command: &CancelAllOrders,
         client_id: ClientId,
-        account_id: AccountId,
+        targets: &[ClientOrderId],
     ) -> Vec<(ExecAlgorithmId, CancelOrder)> {
-        let order_side = command.order_side;
         let candidates: Vec<(OrderAny, bool)> = {
             let cache = self.cache.borrow();
-            cache
-                .orders_active_local_refs(
-                    None,
-                    Some(&command.instrument_id),
-                    None,
-                    None,
-                    order_side,
-                )
-                .into_iter()
-                .filter_map(|order| {
-                    if order
-                        .account_id()
-                        .is_some_and(|order_account_id| order_account_id != account_id)
+            targets
+                .iter()
+                .filter_map(|id| {
+                    let order = cache.order(id)?;
+                    if !order.is_active_local()
+                        || (!order.is_emulated()
+                            && order.emulation_trigger().is_none()
+                            && order.exec_algorithm_id().is_none())
                     {
                         return None;
                     }
-
-                    let cached_client_id = cache.client_id(&order.client_order_id()).copied();
-                    let matches_client = match cached_client_id {
-                        Some(order_client_id) => order_client_id == client_id,
-                        None => command.client_id.is_none(),
-                    };
-
-                    if !matches_client {
+                    let needs_claim = cache.client_id(id).is_none();
+                    if needs_claim && command.client_id.is_some() {
                         return None;
                     }
-
-                    let is_emulated = order.is_emulated() || order.emulation_trigger().is_some();
-                    if !is_emulated && order.exec_algorithm_id().is_none() {
-                        return None;
-                    }
-
-                    Some((order.cloned(), cached_client_id.is_none()))
+                    Some((order.cloned(), needs_claim))
                 })
                 .collect()
         };
@@ -3136,6 +3223,7 @@ impl ExecutionEngine {
         );
 
         let command_id = cmd.command_id;
+        if !self.before_send(|| TradingCommand::CancelOrders(cmd.clone())) { return; }
         if client.batch_cancel_orders(cmd).is_err() {
             log::error!(
                 "Error batch canceling orders: client {}, command {command_id}",

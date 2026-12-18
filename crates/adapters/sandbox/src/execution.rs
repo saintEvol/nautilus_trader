@@ -139,7 +139,13 @@ impl Debug for SandboxExecutionClient {
     }
 }
 
+pub(crate) type MarketFilter = Rc<dyn Fn(InstrumentId, UnixNanos) -> bool>;
+
 impl SandboxExecutionClient {
+    pub(crate) fn set_market_filter(&self, filter: Option<MarketFilter>) {
+        self.inner.borrow_mut().market_filter = filter;
+    }
+
     /// Creates a new [`SandboxExecutionClient`] with an explicitly configured fee model.
     ///
     /// The fee model is resolved once and shared across all matching engines for
@@ -219,6 +225,7 @@ impl SandboxExecutionClient {
 
         let inner = Rc::new_cyclic(|weak: &std::rc::Weak<RefCell<SandboxInner>>| {
             RefCell::new(SandboxInner {
+                market_filter: None,
                 clock: clock.clone(),
                 cache: cache.clone(),
                 config: config.clone(),
@@ -606,19 +613,8 @@ impl SandboxExecutionClient {
         SandboxInner::drain_inbound(&self.inner);
 
         let instrument_id = quote.instrument_id;
-        let instrument = self.cache.borrow().try_instrument(&instrument_id)?.clone();
-
-        if !check_quote_or_drop("quote tick", quote, &instrument) {
-            return Ok(());
-        }
-
-        let mut inner = self.inner.borrow_mut();
-        inner.ensure_matching_engine(&instrument);
-        if let Some(engine) = inner.matching_engines.get_mut(&instrument_id) {
-            engine.process_quote_tick(quote);
-        }
-
-        inner.drain_oto_commands();
+        self.cache.borrow().try_instrument(&instrument_id)?;
+        self.inner.borrow_mut().process_quote_tick(quote);
         Ok(())
     }
 
@@ -635,19 +631,8 @@ impl SandboxExecutionClient {
         }
 
         let instrument_id = trade.instrument_id;
-        let instrument = self.cache.borrow().try_instrument(&instrument_id)?.clone();
-
-        if !check_trade_or_drop("trade tick", trade, &instrument) {
-            return Ok(());
-        }
-
-        let mut inner = self.inner.borrow_mut();
-        inner.ensure_matching_engine(&instrument);
-        if let Some(engine) = inner.matching_engines.get_mut(&instrument_id) {
-            engine.process_trade_tick(trade);
-        }
-
-        inner.drain_oto_commands();
+        self.cache.borrow().try_instrument(&instrument_id)?;
+        self.inner.borrow_mut().process_trade_tick(trade);
         Ok(())
     }
 
@@ -664,19 +649,8 @@ impl SandboxExecutionClient {
         }
 
         let instrument_id = bar.bar_type.instrument_id();
-        let instrument = self.cache.borrow().try_instrument(&instrument_id)?.clone();
-
-        if !check_bar_or_drop("bar", bar, &instrument) {
-            return Ok(());
-        }
-
-        let mut inner = self.inner.borrow_mut();
-        inner.ensure_matching_engine(&instrument);
-        if let Some(engine) = inner.matching_engines.get_mut(&instrument_id) {
-            engine.process_bar(bar);
-        }
-
-        inner.drain_oto_commands();
+        self.cache.borrow().try_instrument(&instrument_id)?;
+        self.inner.borrow_mut().process_bar(bar);
         Ok(())
     }
 
@@ -1187,6 +1161,7 @@ fn predict_paper_complement_preserves_complete_frame_and_exact_size() {
 
 // Wrapped in `Rc<RefCell<>>` so message handlers can hold weak references
 struct SandboxInner {
+    market_filter: Option<MarketFilter>,
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
     config: SandboxExecutionClientConfig,
@@ -1261,6 +1236,12 @@ impl PartialEq for DelayedCommand {
 impl Eq for DelayedCommand {}
 
 impl SandboxInner {
+    fn permits_matching(&self, id: InstrumentId, source: UnixNanos) -> bool {
+        self.market_filter
+            .as_ref()
+            .is_none_or(|allow| allow(id, source))
+    }
+
     fn load_open_orders(&mut self) {
         let venue = self.config.venue;
         let account_id = self.account_id;
@@ -1340,6 +1321,9 @@ impl SandboxInner {
 
     fn process_quote_tick(&mut self, quote: &QuoteTick) {
         let instrument_id = quote.instrument_id;
+        if !self.permits_matching(instrument_id, quote.ts_event) {
+            return;
+        }
 
         let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
         if let Some(instrument) = instrument {
@@ -1367,6 +1351,9 @@ impl SandboxInner {
         }
 
         let instrument_id = trade.instrument_id;
+        if !self.permits_matching(instrument_id, trade.ts_event) {
+            return;
+        }
 
         let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
         if let Some(instrument) = instrument {
@@ -1390,6 +1377,9 @@ impl SandboxInner {
         }
 
         let instrument_id = bar.bar_type.instrument_id();
+        if !self.permits_matching(instrument_id, bar.ts_event) {
+            return;
+        }
 
         let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
         if let Some(instrument) = instrument {
@@ -1419,6 +1409,9 @@ impl SandboxInner {
         use nautilus_model::types::{fixed::FIXED_PRECISION, price::PriceRaw};
 
         let id = deltas.instrument_id;
+        if !self.permits_matching(id, deltas.ts_event) {
+            return Ok(());
+        }
         let instrument = self.cache.borrow().try_instrument(&id)?.clone();
         self.ensure_matching_engine(&instrument);
         if let Some((market, leg)) = prediction_book_identity(&instrument) {
@@ -1467,6 +1460,9 @@ impl SandboxInner {
 
     fn process_order_book_depth(&mut self, depth: &OrderBookDepth) {
         let instrument_id = depth.instrument_id;
+        if !self.permits_matching(instrument_id, depth.ts_event) {
+            return;
+        }
 
         let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
         if let Some(instrument) = instrument {
@@ -2185,6 +2181,27 @@ impl SandboxInner {
     fn apply_trading_command(&mut self, cmd: &TradingCommand) -> anyhow::Result<()> {
         self.inflight_orders.remove(cmd);
 
+        if let Some(allow) = &self.market_filter {
+            let eligible = match cmd {
+                TradingCommand::SubmitOrderList(batch) => batch
+                    .order_inits
+                    .iter()
+                    .all(|leg| allow(leg.instrument_id, batch.ts_init)),
+                TradingCommand::ModifyOrders(batch) => batch
+                    .modifies
+                    .iter()
+                    .all(|leg| allow(leg.instrument_id, batch.ts_init)),
+                TradingCommand::SubmitOrder(_) | TradingCommand::ModifyOrder(_) => {
+                    allow(cmd.instrument_id(), cmd.ts_init())
+                }
+                _ => true, // cancellations, including cancel-all, must remain possible
+            };
+            if !eligible {
+                self.refuse_command(cmd, "Market closed or order predates reopening");
+                return Ok(());
+            }
+        }
+
         // Only a deferred command can overtake the submit that would have created the engine, so
         // build it here and let the venue raise the rejection.
         if matches!(
@@ -2495,6 +2512,10 @@ impl SandboxInner {
         };
 
         if let Some(quote) = quote
+            && self
+                .market_filter
+                .as_ref()
+                .is_none_or(|allow| allow(instrument_id, quote.ts_event))
             && check_quote_or_drop("cached quote tick", &quote, &engine.instrument)
         {
             engine.process_quote_tick(&quote);
@@ -2502,6 +2523,10 @@ impl SandboxInner {
 
         if self.config.trade_execution
             && let Some(trade) = trade
+            && self
+                .market_filter
+                .as_ref()
+                .is_none_or(|allow| allow(instrument_id, trade.ts_event))
             && check_trade_or_drop("cached trade tick", &trade, &engine.instrument)
         {
             engine.process_trade_tick(&trade);

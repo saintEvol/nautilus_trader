@@ -96,6 +96,9 @@ pub struct PostgresCacheConfig {
     pub password: Option<String>,
     /// The Postgres database name.
     pub database: Option<String>,
+    /// Preserve TLS validation and connection options when a host supplies a DSN.
+    #[serde(skip)]
+    pub connection_url: Option<String>,
 }
 
 impl Debug for PostgresCacheConfig {
@@ -166,8 +169,7 @@ mod tests {
         let database = PostgresCacheDatabase {
             pool,
             trader_id: TraderId::from("TRADER-001"),
-            tx,
-            handle,
+            writer: CacheWriter::Queue(tx,handle),
         };
 
         let error = database
@@ -190,8 +192,7 @@ mod tests {
         let database = PostgresCacheDatabase {
             pool,
             trader_id: TraderId::from("TRADER-001"),
-            tx,
-            handle,
+            writer: CacheWriter::Queue(tx,handle),
         };
 
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
@@ -259,23 +260,66 @@ impl CacheDatabaseFactory for PostgresCacheConfig {
     }
 }
 
+pub trait CacheJournal: Debug + Send + Sync {
+    /// Return only after durable commit. A failure is visible to the cache caller.
+    fn append(&self, trader: TraderId, query: DatabaseQuery) -> anyhow::Result<()>;
+}
+
+#[derive(Debug)]
+pub struct JournaledPostgres {
+    pub config: PostgresCacheConfig,
+    pub journal: std::sync::Arc<dyn CacheJournal>,
+}
+
+#[async_trait::async_trait]
+impl CacheDatabaseFactory for JournaledPostgres {
+    async fn create(&self,trader_id:TraderId,_instance_id:UUID4,_config:CacheConfig)
+        -> anyhow::Result<Box<dyn CacheDatabaseAdapter>> {
+        let pool = self.config.open_pool().await?;
+        check_schema_migrated(&pool).await?;
+        check_account_ownership(&pool).await?;
+        Ok(Box::new(PostgresCacheDatabase {
+            pool, trader_id, writer: CacheWriter::Journal(self.journal.clone()),
+        }))
+    }
+}
+
+impl PostgresCacheConfig {
+    fn options(&self) -> Result<PgConnectOptions,sqlx::Error> {
+        if let Some(url) = &self.connection_url { return url.parse(); }
+        Ok(get_postgres_connect_options(self.host.clone(),self.port,self.username.clone(),
+            self.password.clone(),self.database.clone()).into())
+    }
+
+    pub async fn open_pool(&self)->Result<PgPool,sqlx::Error> {
+        PgPool::connect_with(self.options()?).await
+    }
+}
+
+#[derive(Debug)]
+enum CacheWriter {
+    Journal(std::sync::Arc<dyn CacheJournal>),
+    Queue(tokio::sync::mpsc::UnboundedSender<DatabaseQuery>,tokio::task::JoinHandle<()>),
+}
+
 #[derive(Debug)]
 pub struct PostgresCacheDatabase {
     pub pool: PgPool,
     trader_id: TraderId,
-    tx: tokio::sync::mpsc::UnboundedSender<DatabaseQuery>,
-    handle: tokio::task::JoinHandle<()>,
+    writer: CacheWriter,
 }
 
 #[allow(
     clippy::large_enum_variant,
     reason = "variant sizes vary with feature unification; allow stays silent when the lint does not fire"
 )]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DatabaseQuery {
     #[cfg(feature = "defi")]
+    #[serde(skip)]
     DefiCurrency(Currency, std::sync::mpsc::SyncSender<anyhow::Result<()>>),
     #[cfg(feature = "defi")]
+    #[serde(skip)]
     DefiInstrument(
         InstrumentAny,
         Option<InstrumentMigration>,
@@ -295,6 +339,7 @@ pub enum DatabaseQuery {
     AddPositionSnapshot(PositionSnapshot),
     AddAccount(AccountState, bool),
     AddSignal(Signal),
+    #[serde(skip)]
     AddCustom(CustomData),
     AddQuote(QuoteTick),
     AddTrade(TradeTick),
@@ -308,6 +353,12 @@ pub enum DatabaseQuery {
 }
 
 impl PostgresCacheDatabase {
+    fn persist(&self, query: DatabaseQuery) -> anyhow::Result<()> {
+        match &self.writer {
+            CacheWriter::Queue(tx,_) => tx.send(query).map_err(|_| anyhow::anyhow!("cache writer closed")),
+            CacheWriter::Journal(journal) => journal.append(self.trader_id,query),
+        }
+    }
     /// Connects to the Postgres cache database using the concrete backend configuration.
     ///
     /// Loads, trader-owned writes and flushes are scoped to `trader_id`, and account events are
@@ -319,21 +370,12 @@ impl PostgresCacheDatabase {
     /// date, if any account events have no trader (the error lists the accounts to assign), or if
     /// checking account ownership fails.
     ///
-    /// # Panics
-    ///
-    /// Panics if the internal Postgres pool connection attempt (`connect_pg`) unwraps on error.
     pub async fn connect(
         config: PostgresCacheConfig,
         trader_id: TraderId,
     ) -> Result<Self, sqlx::Error> {
-        let pg_connect_options = get_postgres_connect_options(
-            config.host,
-            config.port,
-            config.username,
-            config.password,
-            config.database,
-        );
-        let pool = connect_pg(pg_connect_options.clone().into()).await.unwrap();
+        let pg_connect_options = config.options()?;
+        let pool = PgPool::connect_with(pg_connect_options.clone()).await?;
         check_schema_migrated(&pool).await?;
         check_account_ownership(&pool).await?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DatabaseQuery>();
@@ -349,8 +391,7 @@ impl PostgresCacheDatabase {
         Ok(Self {
             pool,
             trader_id,
-            tx,
-            handle,
+            writer: CacheWriter::Queue(tx,handle),
         })
     }
 
@@ -360,7 +401,7 @@ impl PostgresCacheDatabase {
         query: impl FnOnce(std::sync::mpsc::SyncSender<anyhow::Result<()>>) -> DatabaseQuery,
     ) -> anyhow::Result<()> {
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
-        self.tx.send(query(reply))?;
+        self.persist(query(reply))?;
         let on_runtime = tokio::runtime::Handle::try_current()
             .is_ok_and(|handle| handle.id() == get_runtime().handle().id());
 
@@ -704,18 +745,20 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         let (tx, rx) = std::sync::mpsc::channel();
 
         // The close command follows all pending writes on the FIFO channel and drains the buffer
-        if let Err(e) = self.tx.send(DatabaseQuery::Close) {
+        if let CacheWriter::Queue(tx,handle) = &mut self.writer {
+        if let Err(e) = tx.send(DatabaseQuery::Close) {
             log::warn!("Error sending close: {e:?}");
         }
 
         log_task_awaiting("cache-write");
 
         tokio::task::block_in_place(|| {
-            if let Err(e) = get_runtime().block_on(&mut self.handle) {
+            if let Err(e) = get_runtime().block_on(handle) {
                 log::error!("Error awaiting task 'cache-write': {e:?}");
             }
         });
 
+        }
         log::debug!("Closing connection pool");
 
         tokio::task::block_in_place(|| {
@@ -1103,8 +1146,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
             "{}actor:{actor_id}",
             trader_key_prefix(self.trader_id)
         ));
-        self.tx
-            .send(query)
+        self.persist(query)
             .map_err(|e| anyhow::anyhow!("Failed to queue state deletion: {e}"))
     }
 
@@ -1120,20 +1162,17 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
             "{}strategy:{strategy_id}",
             trader_key_prefix(self.trader_id)
         ));
-        self.tx
-            .send(query)
+        self.persist(query)
             .map_err(|e| anyhow::anyhow!("Failed to queue state deletion: {e}"))
     }
 
     fn delete_order(&self, client_order_id: &ClientOrderId) -> anyhow::Result<()> {
-        self.tx
-            .send(DatabaseQuery::DeleteOrder(*client_order_id))
+        self.persist(DatabaseQuery::DeleteOrder(*client_order_id))
             .map_err(|e| anyhow::anyhow!("Failed to queue order deletion: {e}"))
     }
 
     fn delete_position(&self, position_id: &PositionId) -> anyhow::Result<()> {
-        self.tx
-            .send(DatabaseQuery::DeletePosition(*position_id))
+        self.persist(DatabaseQuery::DeletePosition(*position_id))
             .map_err(|e| anyhow::anyhow!("Failed to queue position deletion: {e}"))
     }
 
@@ -1146,8 +1185,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add(&self, key: String, value: Bytes) -> anyhow::Result<()> {
         let query = DatabaseQuery::Add(key, value.into());
-        self.tx
-            .send(query)
+        self.persist(query)
             .map_err(|e| anyhow::anyhow!("Failed to send query to database message handler: {e}"))
     }
 
@@ -1162,7 +1200,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         }
 
         let query = DatabaseQuery::AddCurrency(*currency);
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to query add_currency to database message handler: {e}")
         })
     }
@@ -1176,7 +1214,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         #[cfg(not(feature = "defi"))]
         {
             let query = DatabaseQuery::AddInstrument(instrument.clone());
-            self.tx.send(query).map_err(|e| {
+            self.persist(query).map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to send query add_instrument to database message handler: {e}"
                 )
@@ -1196,8 +1234,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add_instrument_close(&self, close: &InstrumentClose) -> anyhow::Result<()> {
-        self.tx
-            .send(DatabaseQuery::AddInstrumentClose(*close))
+        self.persist(DatabaseQuery::AddInstrumentClose(*close))
             .map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to send query add_instrument_close to database message handler: {e}"
@@ -1214,21 +1251,21 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_account(&self, account: &AccountAny) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddAccount(account_last_event(account)?, false);
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_account to database message handler: {e}")
         })
     }
 
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddOrder(order_initialized_event(order), client_id);
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_order to database message handler: {e}")
         })
     }
 
     fn add_order_snapshot(&self, snapshot: &OrderSnapshot) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddOrderSnapshot(snapshot.to_owned());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send query add_order_snapshot to database message handler: {e}"
             )
@@ -1241,7 +1278,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         }
         let event = position_last_event(position)?;
         let query = DatabaseQuery::AddPosition(position.id, event);
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_position to database message handler: {e}")
         })?;
 
@@ -1254,7 +1291,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_position_snapshot(&self, snapshot: &PositionSnapshot) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddPositionSnapshot(snapshot.to_owned());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send query add_position_snapshot to database message handler: {e}"
             )
@@ -1267,7 +1304,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddQuote(quote.to_owned());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_quote to database message handler: {e}")
         })
     }
@@ -1300,7 +1337,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddTrade(trade.to_owned());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_trade to database message handler: {e}")
         })
     }
@@ -1344,7 +1381,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_bar(&self, bar: &Bar) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddBar(bar.to_owned());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_bar to database message handler: {e}")
         })
     }
@@ -1398,8 +1435,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
             .all(|value| value.is_finite()) && greeks.rho.is_none_or(f64::is_finite),
             "Cannot persist non-finite GreeksData"
         );
-        self.tx
-            .send(DatabaseQuery::AddGreeks(greeks.clone()))
+        self.persist(DatabaseQuery::AddGreeks(greeks.clone()))
             .map_err(|e| {
                 anyhow::anyhow!("Failed to send query add_greeks to database message handler: {e}")
             })
@@ -1407,8 +1443,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_yield_curve(&self, curve: &YieldCurve) -> anyhow::Result<()> {
         curve.validate()?;
-        self.tx
-            .send(DatabaseQuery::AddYieldCurve(curve.clone()))
+        self.persist(DatabaseQuery::AddYieldCurve(curve.clone()))
             .map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to send query add_yield_curve to database message handler: {e}"
@@ -1418,7 +1453,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_signal(&self, signal: &Signal) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddSignal(signal.to_owned());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_signal to database message handler: {e}")
         })
     }
@@ -1449,7 +1484,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_custom_data(&self, data: &CustomData) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddCustom(data.to_owned());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_signal to database message handler: {e}")
         })
     }
@@ -1565,7 +1600,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         position_id: PositionId,
     ) -> anyhow::Result<()> {
         let query = DatabaseQuery::IndexOrderPosition(client_order_id, position_id);
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send query index_order_position to database message handler: {e}"
             )
@@ -1578,7 +1613,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         }
 
         let query = DatabaseQuery::IndexOrderClients(claims.to_vec());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send query index_order_clients to database message handler: {e}"
             )
@@ -1612,14 +1647,14 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn update_account(&self, account: &AccountAny) -> anyhow::Result<()> {
         let query = DatabaseQuery::AddAccount(account_last_event(account)?, true);
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_account to database message handler: {e}")
         })
     }
 
     fn update_order(&self, event: &OrderEventAny) -> anyhow::Result<()> {
         let query = DatabaseQuery::UpdateOrder(event.clone());
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query update_order to database message handler: {e}")
         })
     }
@@ -1630,7 +1665,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         } else {
             DatabaseQuery::UpdatePosition(position_last_event(position)?)
         };
-        self.tx.send(query).map_err(|e| {
+        self.persist(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query update_position to database message handler: {e}")
         })
     }
@@ -1694,7 +1729,17 @@ fn position_last_event(position: &Position) -> anyhow::Result<OrderFilled> {
 
 async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut VecDeque<DatabaseQuery>) {
     for cmd in buffer.drain(..) {
-        let result: anyhow::Result<()> = match cmd {
+        let result = commit_query(pool,trader_id,cmd).await;
+
+        if let Err(e) = result {
+            log::error!("Error on query: {e:?}");
+        }
+    }
+}
+
+/// Commit a staged native fact. Propagate SQL errors to the durable writer.
+pub async fn commit_query(pool:&PgPool,trader_id:&TraderId,cmd:DatabaseQuery)->anyhow::Result<()> {
+    match cmd {
             #[cfg(feature = "defi")]
             DatabaseQuery::DefiCurrency(..) | DatabaseQuery::DefiInstrument(..) => {
                 unreachable!("DeFi writes execute before buffering")
@@ -1754,10 +1799,5 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut VecDeque
             DatabaseQuery::IndexOrderClients(claims) => {
                 DatabaseQueries::index_order_clients(pool, trader_id, &claims).await
             }
-        };
-
-        if let Err(e) = result {
-            log::error!("Error on query: {e:?}");
-        }
     }
 }

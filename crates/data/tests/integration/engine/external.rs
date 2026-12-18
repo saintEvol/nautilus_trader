@@ -650,7 +650,7 @@ cached_external_data!(
             gamma: 0.25,
             vega: 0.375,
             theta: -0.5,
-            rho: 0.625
+            rho: Some(0.625)
         },
         mark_iv: Some(0.125),
         bid_iv: Some(0.25),

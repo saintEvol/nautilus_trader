@@ -3339,6 +3339,7 @@ mod tests {
             adjustment_type: PositionAdjustmentType::Funding,
             quantity_change: None,
             pnl_change: None,
+            cost_basis_added: None,
             reason: None,
             event_id: UUID4::default(),
             ts_event: UnixNanos::default(),

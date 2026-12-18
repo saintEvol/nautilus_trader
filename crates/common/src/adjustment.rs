@@ -755,7 +755,7 @@ pub fn apply_batch_to_state(
                         ))
                     })?;
             }
-            let adjustment = PositionAdjusted::new(
+            let mut adjustment = PositionAdjusted::new(
                 batch.trader_id,
                 batch.strategy_id,
                 leg.instrument_id,
@@ -772,6 +772,8 @@ pub fn apply_batch_to_state(
                 ts_init,
                 ts_init,
             );
+            // The opened inventory's whole basis is this adjustment's.
+            adjustment.cost_basis_added = Some(position.cost_open);
             let event = PositionEvent::PositionAdjusted(adjustment);
             let topic = switchboard::get_event_position_topic(batch.strategy_id);
             msgbus::publish_position_event(topic, &event);
@@ -784,7 +786,17 @@ pub fn apply_batch_to_state(
             Money::from_decimal(leg.realized_pnl, currency)
                 .expect("realized PnL within Money bounds")
         });
-        let adjustment = PositionAdjusted::new(
+        let (quantity_before, cost_before) = {
+            let cache = cache.borrow();
+            let position = cache.position(&position_id).ok_or_else(|| {
+                adjust_failure(format!(
+                    "adjustment batch {} references unknown position {position_id}",
+                    batch.operation_id
+                ))
+            })?;
+            (position.signed_qty, position.cost_open)
+        };
+        let mut adjustment = PositionAdjusted::new(
             batch.trader_id,
             batch.strategy_id,
             leg.instrument_id,
@@ -800,6 +812,11 @@ pub fn apply_batch_to_state(
             UUID4::new(),
             ts_init,
             ts_init,
+        );
+        // Every inventory change states its basis change: the pure
+        // allocation fixes the average cost after it.
+        adjustment.cost_basis_added = Some(
+            (quantity_before + leg.quantity_change) * leg.avg_px_open_after - cost_before,
         );
         {
             let mut cache = cache.borrow_mut();

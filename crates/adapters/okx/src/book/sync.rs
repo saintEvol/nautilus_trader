@@ -135,6 +135,30 @@ impl BookSyncTracker {
         self.validate_frame(instrument_id, is_snapshot, sequences, now)
     }
 
+    #[cfg(test)]
+    pub(crate) fn validate_sequence_if_subscribed(
+        &self,
+        book_channels: &AtomicMap<InstrumentId, OKXBookChannel>,
+        instrument_id: InstrumentId,
+        is_snapshot: bool,
+        sequences: &[(Option<i64>, u64)],
+        now: Instant,
+    ) -> BookSequenceOutcome {
+        self.validate_frame_if_subscribed(book_channels, instrument_id, is_snapshot, sequences, now)
+            .0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn validate_sequence(
+        &self,
+        instrument_id: InstrumentId,
+        is_snapshot: bool,
+        sequences: &[(Option<i64>, u64)],
+        now: Instant,
+    ) -> BookSequenceOutcome {
+        self.validate_frame(instrument_id, is_snapshot, sequences, now).0
+    }
+
     fn validate_frame(
         &self,
         instrument_id: InstrumentId,

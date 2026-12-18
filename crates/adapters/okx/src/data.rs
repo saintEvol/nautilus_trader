@@ -1284,14 +1284,13 @@ impl OKXDataClient {
         instruments: Vec<InstrumentId>,
     ) -> anyhow::Result<()> {
         let mut routes = Vec::with_capacity(instruments.len());
-        for instrument in instruments {
+        for instrument in &instruments {
             let symbol = instrument.symbol.inner();
             let (base, quote) = parse_base_quote_from_symbol(symbol.as_str())?;
             routes.push((Ustr::from(&format!("{base}-{quote}")), symbol));
         }
-        let pairs: Vec<_> = routes.iter().map(|(pair, _)| *pair).collect();
         self.public_ws()?
-            .subscribe_inst_ids_batch(OKXWsChannel::IndexTickers, &pairs)
+            .subscribe_index_prices_batch(&instruments)
             .await
             .context("batch index price subscription")?;
         self.index_ticker_map.rcu(|map| {
@@ -1307,16 +1306,24 @@ impl OKXDataClient {
         &mut self,
         instruments: Vec<InstrumentId>,
     ) -> anyhow::Result<()> {
-        let mut pairs: Vec<Ustr> = Vec::with_capacity(instruments.len());
+        // Other instruments of the same base pair keep their route and channel.
         for i in &instruments {
             let symbol = i.symbol.inner();
             let (base, quote) = parse_base_quote_from_symbol(symbol.as_str())?;
-            pairs.push(Ustr::from(&format!("{base}-{quote}")));
+            let base_pair = Ustr::from(&format!("{base}-{quote}"));
+            self.index_ticker_map.rcu(|m| {
+                if let Some(set) = m.get_mut(&base_pair) {
+                    set.remove(&symbol);
+                    if set.is_empty() {
+                        m.remove(&base_pair);
+                    }
+                }
+            });
         }
         let ws = self.public_ws()?.clone();
         self.spawn_ws(
             async move {
-                ws.unsubscribe_inst_ids_batch(OKXWsChannel::IndexTickers, &pairs)
+                ws.unsubscribe_index_prices_batch(&instruments)
                     .await
                     .context("batch index price unsubscription")
             },

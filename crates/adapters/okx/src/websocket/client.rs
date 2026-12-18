@@ -1664,6 +1664,68 @@ impl OKXWebSocketClient {
         }
     }
 
+    /// Subscribes index tickers for many instruments in batched ops, sharing
+    /// the per-base-pair reference count of [`Self::subscribe_index_prices`].
+    /// Only base pairs without a subscriber yet are sent to the venue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a symbol has no base pair or a subscription op fails.
+    pub async fn subscribe_index_prices_batch(
+        &self,
+        instrument_ids: &[InstrumentId],
+    ) -> Result<(), OKXWsError> {
+        let _guard = self.index_pair_transition.lock().await;
+        let mut first = Vec::new();
+        for instrument_id in instrument_ids {
+            let base_pair = index_base_pair(instrument_id)?;
+            let mut count = self.index_pair_subscribers.entry(base_pair).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                first.push(base_pair);
+            }
+        }
+        let result = self
+            .subscribe_inst_ids_batch(OKXWsChannel::IndexTickers, &first)
+            .await;
+        if result.is_err() {
+            // See `subscribe_index_prices`: the next caller must re-arm the venue channel.
+            for base_pair in &first {
+                self.index_pair_subscribers.remove(base_pair);
+            }
+        }
+        result
+    }
+
+    /// Unsubscribes index tickers for many instruments in batched ops. A base
+    /// pair is released at the venue only when its last subscriber leaves.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a symbol has no base pair or an unsubscribe op fails.
+    pub async fn unsubscribe_index_prices_batch(
+        &self,
+        instrument_ids: &[InstrumentId],
+    ) -> Result<(), OKXWsError> {
+        let _guard = self.index_pair_transition.lock().await;
+        let mut last = Vec::new();
+        for instrument_id in instrument_ids {
+            let base_pair = index_base_pair(instrument_id)?;
+            let Some(mut count) = self.index_pair_subscribers.get_mut(&base_pair) else {
+                continue;
+            };
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                drop(count);
+                self.index_pair_subscribers
+                    .remove_if(&base_pair, |_, count| *count == 0);
+                last.push(base_pair);
+            }
+        }
+        self.unsubscribe_inst_ids_batch(OKXWsChannel::IndexTickers, &last)
+            .await
+    }
+
     /// Subscribes to option summary data for an instrument family.
     ///
     /// Streams greeks (delta, gamma, vega, theta), implied volatility, and other
@@ -4522,4 +4584,11 @@ mod tests {
 
         assert!(!is_post_only_auto_cancel(&msg));
     }
+}
+
+/// The index-tickers channel is keyed by base pair (e.g. BTC-USDT).
+fn index_base_pair(instrument_id: &InstrumentId) -> Result<Ustr, OKXWsError> {
+    let (base, quote) = parse_base_quote_from_symbol(instrument_id.symbol.as_str())
+        .map_err(|e| OKXWsError::ClientError(e.to_string()))?;
+    Ok(Ustr::from(&format!("{base}-{quote}")))
 }

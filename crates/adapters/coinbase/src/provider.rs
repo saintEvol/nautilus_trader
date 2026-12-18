@@ -27,7 +27,7 @@ use crate::{
     common::enums::CoinbaseProductType,
     http::{
         client::CoinbaseHttpClient,
-        models::{Product, ProductsResponse},
+        models::Product,
         parse::{futures_asset_class, is_perpetual_product, parse_instrument},
     },
 };
@@ -136,19 +136,18 @@ impl CoinbaseInstrumentProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the JSON cannot be deserialized or any product fails to parse.
+    /// Returns an error if the response has no products list. A product that
+    /// cannot be read or parsed is skipped with a warning.
     pub fn load_from_products_response(
         &self,
         json: &serde_json::Value,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
-        let response: ProductsResponse =
-            serde_json::from_value(json.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        let instruments = self.parse_and_cache_products(&response.products)?;
+        let products = products_of(json)?;
+        let instruments = self.parse_and_cache_products(products.iter());
         // Populate the alias map so subscribe paths (which only see the parsed
         // `InstrumentAny`) can resolve a caller-supplied product id back to the
         // canonical id Coinbase uses on the wire.
-        self.client.record_product_aliases(&response.products);
+        self.client.record_product_aliases(&products);
         Ok(instruments)
     }
 
@@ -156,26 +155,21 @@ impl CoinbaseInstrumentProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the JSON cannot be deserialized or any product fails to parse.
+    /// Returns an error if the response has no products list. A product that
+    /// cannot be read or parsed is skipped with a warning.
     pub fn load_from_products_response_filtered(
         &self,
         json: &serde_json::Value,
         product_type: CoinbaseProductType,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
-        let response: ProductsResponse =
-            serde_json::from_value(json.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        let filtered: Vec<&Product> = response
-            .products
-            .iter()
-            .filter(|p| p.product_type == product_type)
-            .collect();
-
-        let instruments = self.parse_and_cache_product_refs(&filtered)?;
+        let products = products_of(json)?;
+        let instruments = self.parse_and_cache_products(
+            products.iter().filter(|p| p.product_type == product_type),
+        );
         // Filtering throws away non-matching products, but their alias
         // metadata is independent of the type filter and should still be
         // recorded so subsequent subscribes can resolve aliased pairs.
-        self.client.record_product_aliases(&response.products);
+        self.client.record_product_aliases(&products);
         Ok(instruments)
     }
 
@@ -214,43 +208,26 @@ impl CoinbaseInstrumentProvider {
         Ok(instrument)
     }
 
-    fn parse_and_cache_products(&self, products: &[Product]) -> anyhow::Result<Vec<InstrumentAny>> {
-        let ts_init = self.client.ts_now();
-        let mut instruments = Vec::with_capacity(products.len());
-
-        for product in products {
-            if !is_supported_product(product) {
-                log::debug!("Skipping unsupported product '{}'", product.product_id);
-                continue;
-            }
-            let instrument = parse_instrument(product, ts_init)?;
-            instruments.push(instrument);
-        }
-
-        self.cache_instruments(&instruments);
-
-        Ok(instruments)
-    }
-
-    fn parse_and_cache_product_refs(
+    fn parse_and_cache_products<'a>(
         &self,
-        products: &[&Product],
-    ) -> anyhow::Result<Vec<InstrumentAny>> {
+        products: impl Iterator<Item = &'a Product>,
+    ) -> Vec<InstrumentAny> {
         let ts_init = self.client.ts_now();
-        let mut instruments = Vec::with_capacity(products.len());
+        let mut instruments = Vec::new();
 
         for product in products {
             if !is_supported_product(product) {
                 log::debug!("Skipping unsupported product '{}'", product.product_id);
                 continue;
             }
-            let instrument = parse_instrument(product, ts_init)?;
-            instruments.push(instrument);
+            match parse_instrument(product, ts_init) {
+                Ok(instrument) => instruments.push(instrument),
+                Err(e) => log::warn!("Skipping product '{}': {e}", product.product_id),
+            }
         }
 
         self.cache_instruments(&instruments);
-
-        Ok(instruments)
+        instruments
     }
 
     fn cache_instrument(&self, instrument: &InstrumentAny) {
@@ -278,6 +255,21 @@ fn is_supported_product(product: &Product) -> bool {
         },
         CoinbaseProductType::Spot => true,
     }
+}
+
+/// Products of a list response; one malformed entry does not discard the rest.
+fn products_of(json: &serde_json::Value) -> anyhow::Result<Vec<Product>> {
+    let entries = json["products"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("products response has no products list"))?;
+    Ok(entries
+        .iter()
+        .filter_map(|entry| {
+            serde_json::from_value(entry.clone())
+                .map_err(|e| log::warn!("Skipping unreadable product {}: {e}", entry["product_id"]))
+                .ok()
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -635,3 +627,4 @@ mod tests {
         assert_eq!(provider.count(), 1);
     }
 }
+

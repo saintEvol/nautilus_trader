@@ -192,6 +192,9 @@ pub struct PredictDataClient {
     demand: Shared<DemandMap>,
     trades: Shared<HashMap<i64, TradesState>>,
     tasks: TaskGroup,
+    /// Instruments subscribed at runtime beyond the configured set; every
+    /// context refresh resolves them too.
+    requested: Shared<Vec<InstrumentId>>,
 }
 
 impl std::fmt::Debug for PredictDataClient {
@@ -273,6 +276,7 @@ impl PredictDataClient {
             demand: Arc::default(),
             trades: Arc::default(),
             tasks: TaskGroup::new(),
+            requested: Arc::default(),
         })
     }
 
@@ -305,51 +309,27 @@ impl PredictDataClient {
     /// Returns an error when the catalog walk fails or its page budget
     /// runs out (truncated discovery must never look complete).
     pub async fn refresh_context(&self) -> anyhow::Result<()> {
-        let ids = self.config.unique_instrument_ids();
-        let pages = self
-            .http
-            .get_markets(None, self.config.discovery_max_pages)
-            .await
-            .map_err(|e: PredictHttpError| anyhow::anyhow!("catalog refresh: {e}"))?;
-        if !pages.complete {
-            anyhow::bail!(
-                "catalog refresh page budget exhausted after {} pages",
-                self.config.discovery_max_pages
-            );
-        }
-        let mut missing = Vec::new();
+        let mut ids = self.config.unique_instrument_ids();
+        for id in self
+            .requested
+            .lock()
+            .map_err(|_| anyhow::anyhow!("requested lock poisoned"))?
+            .iter()
         {
-            // Lock order everywhere: demand → by_instrument → markets.
-            let mut index = self.lock_by_instrument()?;
-            let mut markets = self.lock_markets()?;
-            for instrument_id in ids {
-                let Ok((condition_id, on_chain_id)) = parse_instrument_id(&instrument_id) else {
-                    missing.push(format!("{instrument_id}: not a PREDICT symbol"));
-                    continue;
-                };
-                let Some(market) = pages
-                    .records
-                    .iter()
-                    .find(|market| market.condition_id == condition_id)
-                else {
-                    missing.push(format!("{instrument_id}: market {condition_id} not found"));
-                    continue;
-                };
-                let context = build_context(market)?;
-                if context.lookup(&instrument_id).is_some() {
-                    for instrument in context.instruments() {
-                        index.insert(instrument.id, context.market_id);
-                    }
-                    markets.insert(context.market_id, context);
-                } else {
-                    missing.push(format!(
-                        "{instrument_id}: market has no outcome {on_chain_id}"
-                    ));
-                }
+            if !ids.contains(id) {
+                ids.push(*id);
             }
         }
-        if !missing.is_empty() {
-            log::warn!("unresolved instruments: {}", missing.join("; "));
+        let resolved =
+            resolve_markets(&self.http, &ids, self.config.discovery_max_pages).await?;
+        // Lock order everywhere: demand → by_instrument → markets.
+        let mut index = self.lock_by_instrument()?;
+        let mut markets = self.lock_markets()?;
+        for context in resolved {
+            for instrument in context.instruments() {
+                index.insert(instrument.id, context.market_id);
+            }
+            markets.insert(context.market_id, context);
         }
         Ok(())
     }
@@ -376,15 +356,41 @@ impl PredictDataClient {
         delta: i32,
     ) -> anyhow::Result<()> {
         let Some(market_id) = self.market_of(instrument_id).map(|m| m.market_id) else {
-            // Pre-connect demand for a configured instrument is recorded
-            // and replayed once connect() resolves the market context;
-            // instruments outside the configured bootstrap set are a loud
-            // rejection (mirrors the kalshi client).
-            anyhow::ensure!(
-                self.config.instrument_ids.contains(instrument_id),
-                "instrument {instrument_id} is not a configured PREDICT instrument"
-            );
+            // Demand for an unresolved instrument is recorded and replayed
+            // once its market is resolved: at connect for the configured
+            // set, otherwise by a catalog lookup started here.
+            parse_instrument_id(instrument_id).map_err(|e| anyhow::anyhow!(e))?;
+            if !self.config.instrument_ids.contains(instrument_id) {
+                let mut requested = self
+                    .requested
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("requested lock poisoned"))?;
+                if !requested.contains(instrument_id) {
+                    requested.push(*instrument_id);
+                }
+            }
             let mut demand = self.lock_demand()?;
+            // Resolved meanwhile: take the live path.
+            if self
+                .lock_by_instrument()?
+                .contains_key(instrument_id)
+            {
+                drop(demand);
+                return self.adjust_demand(instrument_id, channel, delta);
+            }
+            if delta > 0
+                && let Some(ws) = self.ws_client.clone()
+            {
+                self.tasks.spawn(resolve_runtime_instrument(
+                    *instrument_id,
+                    Arc::clone(&self.http),
+                    self.config.discovery_max_pages,
+                    ws,
+                    Arc::clone(&self.demand),
+                    Arc::clone(&self.by_instrument),
+                    Arc::clone(&self.markets),
+                ))?;
+            }
             let entry = demand.entry(*instrument_id).or_default();
             let current = entry.count(channel);
             if delta < 0 && current == 0 {
@@ -456,6 +462,110 @@ impl PredictDataClient {
             .lock()
             .map_err(|_| anyhow::anyhow!("demand lock poisoned"))
     }
+}
+
+/// Resolves an instrument subscribed at runtime and subscribes the demand
+/// recorded for it meanwhile. Index insertion and replay happen under the
+/// demand lock, so a concurrent subscriber is counted exactly once.
+async fn resolve_runtime_instrument(
+    instrument_id: InstrumentId,
+    http: Arc<PredictHttpClient>,
+    max_pages: u32,
+    ws: PredictWebSocketClient,
+    demand: Shared<DemandMap>,
+    by_instrument: Shared<InstrumentIndex>,
+    markets: Shared<MarketMap>,
+) {
+    let context = match resolve_markets(&http, &[instrument_id], max_pages).await {
+        Ok(mut resolved) if !resolved.is_empty() => resolved.remove(0),
+        Ok(_) => return,
+        Err(e) => {
+            log::warn!("{instrument_id} could not be resolved for its subscription: {e}");
+            return;
+        }
+    };
+    let (Ok(demand), Ok(mut index), Ok(mut markets)) =
+        (demand.lock(), by_instrument.lock(), markets.lock())
+    else {
+        log::error!("Predict subscription state lock poisoned");
+        return;
+    };
+    if index.contains_key(&instrument_id) {
+        return;
+    }
+    for instrument in context.instruments() {
+        index.insert(instrument.id, context.market_id);
+    }
+    let market_id = context.market_id;
+    markets.insert(market_id, context);
+    for (id, entry) in demand.iter() {
+        if index.get(id) != Some(&market_id) {
+            continue;
+        }
+        for channel in [
+            Channel::Book,
+            Channel::Quotes,
+            Channel::Status,
+            Channel::Close,
+            Channel::Trades,
+        ] {
+            for _ in 0..entry.count(channel) {
+                for prefix in channel_topics(channel) {
+                    if let Err(e) = ws.subscribe(&market_topic(prefix, market_id)) {
+                        log::warn!("{id} subscription after resolution failed: {e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One catalog walk resolving the markets of the given instruments.
+///
+/// # Errors
+///
+/// Returns an error when the catalog walk fails or its page budget runs out
+/// (truncated discovery must never look complete).
+async fn resolve_markets(
+    http: &PredictHttpClient,
+    ids: &[InstrumentId],
+    max_pages: u32,
+) -> anyhow::Result<Vec<MarketContext>> {
+    let pages = http
+        .get_markets(None, max_pages)
+        .await
+        .map_err(|e: PredictHttpError| anyhow::anyhow!("catalog refresh: {e}"))?;
+    if !pages.complete {
+        anyhow::bail!("catalog refresh page budget exhausted after {max_pages} pages");
+    }
+    let mut missing = Vec::new();
+    let mut resolved: Vec<MarketContext> = Vec::new();
+    for instrument_id in ids {
+        let Ok((condition_id, on_chain_id)) = parse_instrument_id(instrument_id) else {
+            missing.push(format!("{instrument_id}: not a PREDICT symbol"));
+            continue;
+        };
+        let Some(market) = pages
+            .records
+            .iter()
+            .find(|market| market.condition_id == condition_id)
+        else {
+            missing.push(format!("{instrument_id}: market {condition_id} not found"));
+            continue;
+        };
+        let context = build_context(market)?;
+        if context.lookup(instrument_id).is_some() {
+            if !resolved.iter().any(|known| known.market_id == context.market_id) {
+                resolved.push(context);
+            }
+        } else {
+            missing.push(format!("{instrument_id}: market has no outcome {on_chain_id}"));
+        }
+    }
+    if !missing.is_empty() {
+        log::warn!("unresolved instruments: {}", missing.join("; "));
+    }
+    Ok(resolved)
 }
 
 /// Builds the market context: the `indexSet == 1` outcome is the pricing

@@ -99,6 +99,7 @@ impl BookSyncTracker {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn record_snapshot(
         &self,
         channel: &str,
@@ -106,28 +107,39 @@ impl BookSyncTracker {
         generation: Option<&CancellationToken>,
         now: Instant,
     ) -> bool {
+        self.accept_snapshot_frame(channel, timestamp, generation, now)
+            .is_some()
+    }
+
+    pub(crate) fn accept_snapshot_frame(
+        &self,
+        channel: &str,
+        timestamp: i64,
+        generation: Option<&CancellationToken>,
+        now: Instant,
+    ) -> Option<nautilus_model::data::LiveBookSequence> {
         let mut books = self.books.lock();
 
         let Some(book) = books.get_mut(channel) else {
-            return false;
+            return None;
         };
 
         if generation.is_some_and(CancellationToken::is_cancelled)
             || book.write.gate.lock().is_closed()
         {
-            return false;
+            return None;
         }
 
         if book.timestamp.is_some_and(|last| timestamp <= last) || timestamp < 0 {
-            return false;
+            return None;
         }
 
         if !book.sync.accept_snapshot(timestamp, now) {
-            return false;
+            return None;
         }
 
         book.timestamp = Some(timestamp);
-        true
+        book.sync.live_sequence()
     }
 
     pub(crate) fn reject_snapshot(

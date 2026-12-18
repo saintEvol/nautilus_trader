@@ -2387,7 +2387,7 @@ pub(super) mod tests {
         };
         assert!(!output_gate.lock().is_closed());
         let mut published = false;
-        tracker.record_compact(id, is_snapshot, Instant::now(), |deltas, _| {
+        tracker.record_compact(id, is_snapshot, Instant::now(), |deltas, _, _| {
             published = deltas;
         });
         assert!(published);

@@ -2406,7 +2406,7 @@ mod tests {
         );
         assert!(RecordFlag::F_LAST.matches(ask_update_deltas.deltas[1].flags));
 
-        let book = harness
+        let (book, _) = harness
             .l2_books
             .books
             .get(&make_instrument().id())

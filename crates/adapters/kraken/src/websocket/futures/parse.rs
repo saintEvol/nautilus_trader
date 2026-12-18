@@ -147,7 +147,7 @@ pub fn parse_futures_ws_book_snapshot_deltas(
             instrument_id,
             BookAction::Add,
             order,
-            0,
+            nautilus_model::enums::RecordFlag::F_SNAPSHOT as u8,
             seq,
             ts_event,
             ts_init,
@@ -168,7 +168,7 @@ pub fn parse_futures_ws_book_snapshot_deltas(
             instrument_id,
             BookAction::Add,
             order,
-            0,
+            nautilus_model::enums::RecordFlag::F_SNAPSHOT as u8,
             seq,
             ts_event,
             ts_init,
@@ -176,6 +176,9 @@ pub fn parse_futures_ws_book_snapshot_deltas(
         seq += 1;
     }
 
+    if let Some(last) = deltas.last_mut() {
+        last.flags |= nautilus_model::enums::RecordFlag::F_LAST as u8;
+    }
     Ok(deltas)
 }
 
@@ -211,7 +214,7 @@ pub fn parse_futures_ws_book_delta(
         instrument.id(),
         action,
         order,
-        0,
+        nautilus_model::enums::RecordFlag::F_LAST as u8,
         sequence,
         ts_event,
         ts_init,

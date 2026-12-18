@@ -46,7 +46,9 @@ use crate::timer::{
 /// This clock is thread-affine; use it only from the thread that created it.
 #[derive(Debug)]
 pub struct VirtualClock {
-    time: AtomicTime,
+    time: Arc<AtomicTime>,
+    #[cfg(feature = "live")]
+    live_schedule: bool,
     timers: BTreeMap<Ustr, VirtualTimer>,
     pub(super) timer_queue: BinaryHeap<ScheduledTimeEvent>,
     callbacks: CallbackRegistry,
@@ -56,12 +58,54 @@ impl VirtualClock {
     /// Creates a virtual clock at the UNIX epoch with no timers or callbacks.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_time(Arc::new(AtomicTime::new(false, UnixNanos::default())))
+    }
+
+    /// Share a controlled timestamp while keeping a component's timers and callbacks private.
+    #[must_use]
+    pub fn with_time(time: Arc<AtomicTime>) -> Self {
         Self {
-            time: AtomicTime::new(false, UnixNanos::default()),
+            time,
+            #[cfg(feature = "live")]
+            live_schedule: false,
             timers: BTreeMap::new(),
             timer_queue: BinaryHeap::new(),
             callbacks: CallbackRegistry::new(),
         }
+    }
+
+    /// Use the same first deadline and fixed-period grid as a live component.
+    #[cfg(feature = "live")]
+    #[must_use]
+    pub fn for_live_replay(time: Arc<AtomicTime>) -> Self {
+        Self {
+            live_schedule: true,
+            ..Self::with_time(time)
+        }
+    }
+
+    /// Move the observation clock without dispatching timers. Replay fires them
+    /// at their recorded position in the execution stream.
+    pub fn set_dispatch_time(&mut self, stamp: UnixNanos) {
+        self.time.set_time(stamp.max(self.timestamp_ns()));
+    }
+
+    /// Advance just the timer selected by a recorded dispatch. Other due
+    /// timers stay scheduled so their callbacks can follow the source order.
+    pub fn take_recorded_timer(&mut self, name: &str, scheduled: UnixNanos) -> Option<TimeEventHandler> {
+        if scheduled > self.timestamp_ns() {
+            return None;
+        }
+        let entry = Self::scheduled_event(self.timers.get(&Ustr::from(name))?);
+        if entry.0.ts_event != scheduled {
+            return None;
+        }
+        let (event, next) = self.advance_timer_from_entry(&entry.0)?;
+        if let Some(next) = next {
+            self.timer_queue.push(next);
+        }
+        self.compact_timer_queue_if_needed();
+        Some(self.callbacks.get_handler(event))
     }
 
     /// Advances active timers through `to_time_ns` and returns their due events.
@@ -238,6 +282,14 @@ impl VirtualClock {
             stop_time_ns,
             fire_immediately,
         );
+        #[cfg(feature = "live")]
+        let timer = if self.live_schedule {
+            let mut timer = timer;
+            timer.align_live_schedule(self.timestamp_ns());
+            timer
+        } else {
+            timer
+        };
         self.insert_timer(timer);
 
         Ok(())
@@ -433,7 +485,7 @@ impl Clock for VirtualClock {
     }
 
     fn reset(&mut self) {
-        self.time = AtomicTime::new(false, UnixNanos::default());
+        self.time.set_time(UnixNanos::default());
         self.timers = BTreeMap::new();
         self.timer_queue = BinaryHeap::new();
         self.callbacks.clear();

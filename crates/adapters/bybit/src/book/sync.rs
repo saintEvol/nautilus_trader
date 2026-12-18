@@ -90,6 +90,7 @@ impl BookSyncTracker {
         books.remove(&instrument_id).is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn validate(
         &self,
         instrument_id: InstrumentId,
@@ -97,12 +98,35 @@ impl BookSyncTracker {
         update_id: u64,
         now: Instant,
     ) -> BookSequenceOutcome {
+        self.validate_frame(instrument_id, is_snapshot, update_id, now)
+            .0
+    }
+
+    pub(crate) fn validate_frame(
+        &self,
+        instrument_id: InstrumentId,
+        is_snapshot: bool,
+        update_id: u64,
+        now: Instant,
+    ) -> (
+        BookSequenceOutcome,
+        Option<nautilus_model::data::LiveBookSequence>,
+    ) {
         let mut books = self.books.lock();
-
         let Some(book) = books.get_mut(&instrument_id) else {
-            return BookSequenceOutcome::Suppress;
+            return (BookSequenceOutcome::Suppress, None);
         };
+        let outcome = Self::validate_book(book, instrument_id, is_snapshot, update_id, now);
+        (outcome, book.live_sequence())
+    }
 
+    fn validate_book(
+        book: &mut Book,
+        instrument_id: InstrumentId,
+        is_snapshot: bool,
+        update_id: u64,
+        now: Instant,
+    ) -> BookSequenceOutcome {
         if book.is_send_pending() {
             return BookSequenceOutcome::Suppress;
         }

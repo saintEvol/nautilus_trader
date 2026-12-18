@@ -693,6 +693,7 @@ impl LiveNode {
                 phase: self.dispatch_phase(),
                 branch,
                 executed,
+                engine_time: Some(self.kernel.generate_timestamp_ns()),
                 message,
             });
         }
@@ -1445,6 +1446,10 @@ impl LiveNode {
             return result;
         }
 
+        if let Some(observer) = &self.dispatch_observer {
+            observer.observe_opening(&self.kernel.cache().borrow(), self.kernel.generate_timestamp_ns(),
+                self.kernel.exec_engine().borrow().recording_routes());
+        }
         if let Err(e) = self.kernel.start_trader() {
             let result = self.abort_after_trader_start_failure(e).await;
             Self::drain_channels(
@@ -1671,6 +1676,10 @@ impl LiveNode {
         let mut skip_time = false;
         let mut skip_data = false;
 
+        let idle_observer = self
+            .dispatch_observer
+            .clone()
+            .filter(|observer| observer.notify_when_idle());
         let dispatch_result = loop {
             let callbacks_pending = match drain_callbacks().await {
                 Ok(pending) => pending,
@@ -1693,6 +1702,20 @@ impl LiveNode {
             let commands_empty = data_cmd_rx.is_empty();
             let poll_time = !skip_time || (data_evt_rx.is_empty() && commands_empty);
             let poll_data = !skip_data || commands_empty;
+
+            if let Some(observer) = &idle_observer
+                && is_running
+                && !callbacks_pending
+                && commands_empty
+                && data_evt_rx.is_empty()
+                && time_evt_rx.is_empty()
+                && system_evt_rx.is_empty()
+                && system_cmd_rx.is_empty()
+                && exec_evt_rx.is_empty()
+                && exec_cmd_rx.is_empty()
+            {
+                observer.observe_idle(&self.kernel.cache().borrow());
+            }
 
             tokio::select! {
                 biased;
@@ -1862,6 +1885,14 @@ impl LiveNode {
                         data_commands: data_cmd_rx.len(),
                         callbacks_pending,
                     });
+
+                    if !callbacks_pending && time_evt_rx.is_empty() && system_evt_rx.is_empty()
+                        && system_cmd_rx.is_empty() && exec_evt_rx.is_empty() && exec_cmd_rx.is_empty()
+                        && data_evt_rx.is_empty() && data_cmd_rx.is_empty()
+                        && let Some(observer) = &self.dispatch_observer
+                    {
+                        observer.observe_checkpoint(&self.kernel.cache().borrow());
+                    }
 
                     if let Some(queue_monitor) = queue_monitor.as_mut() {
                         let transitions = queue_monitor.evaluate(metrics.snapshot());
@@ -2114,6 +2145,9 @@ impl LiveNode {
             &mut data_cmd_rx,
         );
 
+        if let Some(observer) = &self.dispatch_observer {
+            observer.observe_final(&self.kernel.cache().borrow(), stop_result.is_ok());
+        }
         log::info!("Event loop stopped");
 
         stop_result
@@ -2640,6 +2674,9 @@ impl LiveNode {
             log::error!("Error stopping plug-in controllers: {e}");
         }
 
+        if let Some(observer) = &self.dispatch_observer {
+            observer.observe_stopping(self.kernel.generate_timestamp_ns());
+        }
         self.kernel.stop_trader();
         let delay = self.kernel.delay_post_stop();
         log::info!("Awaiting residual events ({delay:?})...");
@@ -2734,6 +2771,7 @@ impl LiveNode {
                     phase,
                     branch,
                     executed,
+                    engine_time: None,
                     message,
                 });
             }

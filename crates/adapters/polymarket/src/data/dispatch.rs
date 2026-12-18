@@ -457,7 +457,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                             drop(book);
 
                             match apply_snapshot_and_diff(&mut scratch, &deltas) {
-                                Ok(effective) => Some((effective, scratch)),
+                                Ok(effective) => Some((effective, scratch, Some(deltas))),
                                 Err(e) => {
                                     log::error!(
                                         "Failed to apply book snapshot for {instrument_id}: {e}"
@@ -469,7 +469,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                         None => {
                             let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
                             match book.apply_deltas(&deltas) {
-                                Ok(()) => Some((Some(deltas), book)),
+                                Ok(()) => Some((Some(deltas), book, None)),
                                 Err(e) => {
                                     log::error!(
                                         "Failed to apply book snapshot for {instrument_id}: {e}"
@@ -486,12 +486,12 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 };
 
                 match staged {
-                    Some((emit, baseline)) => {
+                    Some((emit, baseline, full_snapshot)) => {
                         // An obsolete snapshot (a send still in flight) must
                         // not seed the book or emit deltas, but quote handling
                         // below still runs: quotes are an independent
                         // subscription.
-                        if ctx.subscriptions.book_sync.record_snapshot_if_subscribed(
+                        if let Some((sequence, needs_baseline)) = ctx.subscriptions.book_sync.accept_snapshot_frame(
                             &ctx.subscriptions.active_delta_subs,
                             instrument_id,
                             Instant::now(),
@@ -505,7 +505,10 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                                 state.accept_snapshot(verified);
                             }
 
-                            if let Some(deltas) = emit {
+                            // A new sequence always starts with a complete baseline, even when the levels are unchanged.
+                            let frame = if needs_baseline { full_snapshot.or(emit) } else { emit };
+                            if let Some(mut deltas) = frame {
+                                deltas.live_sequence = Some(sequence);
                                 let data: NautilusData = deltas.into();
                                 if let Err(e) = ctx.data_sender.send(DataEvent::Data(data)) {
                                     log::error!("Failed to emit book deltas: {e}");
@@ -1401,10 +1404,10 @@ fn handle_book_changes(
         return;
     }
 
-    let outcome = ctx
+    let (outcome, live_sequence) = ctx
         .subscriptions
         .book_sync
-        .validate_incremental_if_subscribed(
+        .validate_incremental_frame(
             &ctx.subscriptions.active_delta_subs,
             instrument_id,
             Instant::now(),
@@ -1423,7 +1426,8 @@ fn handle_book_changes(
     let result = apply_book_changes(ctx, meta, changes, ts_event, ts_init, state);
 
     match result {
-        Ok(Some(deltas)) => {
+        Ok(Some(mut deltas)) => {
+            deltas.live_sequence = live_sequence;
             drop(integrity);
 
             if let Err(e) = ctx.data_sender.send(DataEvent::Data(deltas.into())) {

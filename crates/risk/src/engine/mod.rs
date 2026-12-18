@@ -1233,6 +1233,18 @@ impl RiskEngine {
         client_id: Option<ClientId>,
     ) -> Option<Vec<Reservation>> {
         let venue = instrument.id().venue;
+        if let [order] = orders {
+            let account_id = self.order_account_id(order, client_id, venue);
+            return self.check_orders_risk_for_account(
+                instrument,
+                &[order],
+                account_id,
+                client_id,
+                full_position_exit,
+                check,
+            );
+        }
+
         let mut orders_by_account: AHashMap<Option<AccountId>, Vec<&OrderAny>> = AHashMap::new();
         for order in orders {
             orders_by_account
@@ -1362,18 +1374,12 @@ impl RiskEngine {
             }
         };
 
-        let mut market_prices = Vec::with_capacity(orders.len());
-
-        for order in orders {
-            let price = match order {
-                OrderAny::Market(_) | OrderAny::MarketToLimit(_) => {
-                    self.market_order_price(instrument.id(), order.order_side())
-                }
-                _ => None,
-            };
-
-            market_prices.push(price);
-        }
+        let market_prices = orders.iter().map(|order| match order {
+            OrderAny::Market(_) | OrderAny::MarketToLimit(_) => {
+                self.market_order_price(instrument.id(), order.order_side())
+            }
+            _ => None,
+        });
 
         let resolved_account = account_id.and_then(|account_id| {
             self.cache

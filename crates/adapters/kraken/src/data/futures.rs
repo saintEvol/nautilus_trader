@@ -79,6 +79,9 @@ use crate::{
     },
 };
 
+mod live_book;
+use live_book::FuturesLiveBook;
+
 /// Kraken Futures data client.
 ///
 /// Provides real-time market data from Kraken Futures markets.
@@ -291,9 +294,10 @@ impl KrakenFuturesDataClient {
         let book_sequence = Arc::new(AtomicU64::new(0));
         let cancellation_token = self.cancellation_token.clone();
         let clock = self.clock;
+        let ws = self.ws.clone();
 
         let future = async move {
-            let mut order_books: AHashMap<InstrumentId, OrderBook> = AHashMap::new();
+            let mut order_books = AHashMap::new();
 
             loop {
                 tokio::select! {
@@ -304,7 +308,7 @@ impl KrakenFuturesDataClient {
                     msg = rx.recv() => {
                         match msg {
                             Some(ws_msg) => {
-                                Self::handle_ws_message(
+                                if let Some(id) = Self::handle_ws_message(
                                     ws_msg,
                                     &data_sender,
                                     &instruments,
@@ -314,7 +318,9 @@ impl KrakenFuturesDataClient {
                                     &last_quotes,
                                     &book_sequence,
                                     clock,
-                                );
+                                ) && let Err(error) = ws.refresh_book(id.symbol).await {
+                                    log::warn!("Failed to request a fresh Kraken Futures book for {id}: {error}");
+                                }
                             }
                             None => {
                                 log::debug!("Futures WebSocket stream ended");
@@ -338,11 +344,11 @@ impl KrakenFuturesDataClient {
         instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
         quote_instruments: &Arc<AtomicSet<InstrumentId>>,
         book_instruments: &Arc<AtomicSet<InstrumentId>>,
-        order_books: &mut AHashMap<InstrumentId, OrderBook>,
+        order_books: &mut AHashMap<InstrumentId, FuturesLiveBook>,
         last_quotes: &DashMap<InstrumentId, QuoteTick>,
         book_sequence: &Arc<AtomicU64>,
         clock: &'static AtomicTime,
-    ) {
+    ) -> Option<InstrumentId> {
         let ts_init = clock.get_time_ns();
 
         match msg {
@@ -352,7 +358,7 @@ impl KrakenFuturesDataClient {
                     lookup_instrument_in_snapshot(&instruments, ticker.product_id.as_str())
                 else {
                     log::warn!("No instrument for product_id: {}", ticker.product_id);
-                    return;
+                    return None;
                 };
 
                 if let Some(mark) = parse_futures_ws_mark_price(&ticker, instrument, ts_init)
@@ -379,7 +385,7 @@ impl KrakenFuturesDataClient {
                     lookup_instrument_in_snapshot(&instruments, trade.product_id.as_str())
                 else {
                     log::warn!("No instrument for product_id: {}", trade.product_id);
-                    return;
+                    return None;
                 };
 
                 match parse_futures_ws_trade_tick(&trade, instrument, ts_init) {
@@ -393,97 +399,123 @@ impl KrakenFuturesDataClient {
             }
             KrakenFuturesWsMessage::BookSnapshot(snapshot) => {
                 let instruments = instruments.load();
-                let Some(instrument) =
-                    lookup_instrument_in_snapshot(&instruments, snapshot.product_id.as_str())
-                else {
-                    log::warn!("No instrument for product_id: {}", snapshot.product_id);
-                    return;
-                };
+                let instrument =
+                    lookup_instrument_in_snapshot(&instruments, snapshot.product_id.as_str())?;
                 let instrument_id = instrument.id();
                 let sequence = book_sequence.load(Ordering::Relaxed);
-
-                match parse_futures_ws_book_snapshot_deltas(
-                    &snapshot, instrument, sequence, ts_init,
-                ) {
-                    Ok(delta_vec) => {
-                        if delta_vec.is_empty() {
-                            return;
-                        }
-                        book_sequence.fetch_add(delta_vec.len() as u64, Ordering::Relaxed);
-                        let deltas = OrderBookDeltas::new(instrument_id, delta_vec);
-
-                        let has_quote_sub = quote_instruments.contains(&instrument_id);
-                        let book = order_books
-                            .entry(instrument_id)
-                            .or_insert_with(|| OrderBook::new(instrument_id, BookType::L2_MBP));
-
-                        if let Err(e) = book.apply_deltas(&deltas) {
-                            log::error!("Failed to apply snapshot deltas to order book: {e}");
-                        } else if has_quote_sub {
+                let replacement =
+                    parse_futures_ws_book_snapshot_deltas(&snapshot, instrument, sequence, ts_init)
+                        .and_then(|deltas| {
+                            let frame = OrderBookDeltas::new(instrument_id, deltas);
+                            let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+                            book.apply_deltas(&frame)?;
+                            Ok((frame, book))
+                        });
+                match replacement {
+                    Ok((mut frame, book)) => {
+                        book_sequence.fetch_add(frame.deltas.len() as u64, Ordering::Relaxed);
+                        let state = match order_books.entry(instrument_id) {
+                            std::collections::hash_map::Entry::Occupied(entry)
+                                if entry.get().exchange_sequence == snapshot.seq =>
+                            {
+                                let state = entry.into_mut();
+                                state.book = book;
+                                state
+                            }
+                            entry => {
+                                last_quotes.remove(&instrument_id);
+                                entry
+                                    .insert_entry(FuturesLiveBook::new(book, snapshot.seq))
+                                    .into_mut()
+                            }
+                        };
+                        frame.live_sequence = Some(state.live_sequence());
+                        if quote_instruments.contains(&instrument_id) {
                             Self::maybe_emit_quote(
-                                book,
+                                state,
                                 instrument_id,
                                 last_quotes,
                                 ts_init,
                                 sender,
                             );
                         }
-
-                        let has_book_sub = book_instruments.contains(&instrument_id);
-
-                        if has_book_sub
-                            && let Err(e) =
-                                sender.send(DataEvent::Data(Data::BookDeltas(Box::new(deltas))))
+                        if book_instruments.contains(&instrument_id)
+                            && let Err(error) =
+                                sender.send(DataEvent::Data(Data::BookDeltas(Box::new(frame))))
                         {
-                            log::error!("Failed to send book snapshot deltas: {e}");
+                            log::error!("Failed to send book snapshot: {error}");
                         }
                     }
-                    Err(e) => log::error!("Failed to parse book snapshot: {e}"),
+                    Err(error) => {
+                        log::warn!(
+                            "Invalid Kraken Futures book snapshot for {instrument_id}: {error}"
+                        );
+                        order_books.remove(&instrument_id);
+                        last_quotes.remove(&instrument_id);
+                        return Some(instrument_id);
+                    }
                 }
             }
             KrakenFuturesWsMessage::BookDelta(delta) => {
                 let instruments = instruments.load();
-                let Some(instrument) =
-                    lookup_instrument_in_snapshot(&instruments, delta.product_id.as_str())
-                else {
-                    log::warn!("No instrument for product_id: {}", delta.product_id);
-                    return;
-                };
+                let instrument =
+                    lookup_instrument_in_snapshot(&instruments, delta.product_id.as_str())?;
                 let instrument_id = instrument.id();
-                let sequence = book_sequence.fetch_add(1, Ordering::Relaxed);
-                match parse_futures_ws_book_delta(&delta, instrument, sequence, ts_init) {
-                    Ok(book_delta) => {
-                        let deltas = OrderBookDeltas::new(instrument_id, vec![book_delta]);
+                let state = order_books.get_mut(&instrument_id)?;
+                if delta.seq <= state.exchange_sequence {
+                    return None;
+                }
+                if state.exchange_sequence.checked_add(1) != Some(delta.seq) {
+                    log::warn!(
+                        "Kraken Futures book sequence gap for {instrument_id}: {} to {}",
+                        state.exchange_sequence,
+                        delta.seq
+                    );
+                    order_books.remove(&instrument_id);
+                    last_quotes.remove(&instrument_id);
+                    return Some(instrument_id);
+                }
 
-                        let has_quote_sub = quote_instruments.contains(&instrument_id);
-
-                        if let Some(book) = order_books.get_mut(&instrument_id) {
-                            if let Err(e) = book.apply_deltas(&deltas) {
-                                log::error!("Failed to apply delta to order book: {e}");
-                            } else if has_quote_sub {
-                                Self::maybe_emit_quote(
-                                    book,
-                                    instrument_id,
-                                    last_quotes,
-                                    ts_init,
-                                    sender,
-                                );
-                            }
+                let sequence = book_sequence.load(Ordering::Relaxed);
+                let update = parse_futures_ws_book_delta(&delta, instrument, sequence, ts_init)
+                    .and_then(|delta| {
+                        let frame = OrderBookDeltas::new(instrument_id, vec![delta]);
+                        state.book.apply_deltas(&frame)?;
+                        Ok(frame)
+                    });
+                match update {
+                    Ok(mut frame) => {
+                        book_sequence.fetch_add(1, Ordering::Relaxed);
+                        state.exchange_sequence = delta.seq;
+                        frame.live_sequence = Some(state.live_sequence());
+                        if quote_instruments.contains(&instrument_id) {
+                            Self::maybe_emit_quote(
+                                state,
+                                instrument_id,
+                                last_quotes,
+                                ts_init,
+                                sender,
+                            );
                         }
-
-                        let has_book_sub = book_instruments.contains(&instrument_id);
-
-                        if has_book_sub
-                            && let Err(e) =
-                                sender.send(DataEvent::Data(Data::BookDeltas(Box::new(deltas))))
+                        if book_instruments.contains(&instrument_id)
+                            && let Err(error) =
+                                sender.send(DataEvent::Data(Data::BookDeltas(Box::new(frame))))
                         {
-                            log::error!("Failed to send book delta: {e}");
+                            log::error!("Failed to send book delta: {error}");
                         }
                     }
-                    Err(e) => log::error!("Failed to parse book delta: {e}"),
+                    Err(error) => {
+                        log::warn!(
+                            "Invalid Kraken Futures book update for {instrument_id}: {error}"
+                        );
+                        order_books.remove(&instrument_id);
+                        last_quotes.remove(&instrument_id);
+                        return Some(instrument_id);
+                    }
                 }
             }
             KrakenFuturesWsMessage::Reconnected => {
+                order_books.clear();
                 last_quotes.clear();
                 log::info!("Futures WebSocket reconnected");
             }
@@ -492,15 +524,17 @@ impl KrakenFuturesDataClient {
             | KrakenFuturesWsMessage::FillsDelta(_)
             | KrakenFuturesWsMessage::Challenge(_) => {}
         }
+        None
     }
 
     fn maybe_emit_quote(
-        book: &OrderBook,
+        state: &FuturesLiveBook,
         instrument_id: InstrumentId,
         last_quotes: &DashMap<InstrumentId, QuoteTick>,
         ts_init: UnixNanos,
         sender: &EventSender<DataEvent>,
     ) {
+        let book = &state.book;
         let (Some(bid_price), Some(ask_price)) = (book.best_bid_price(), book.best_ask_price())
         else {
             return;
@@ -535,7 +569,7 @@ impl KrakenFuturesDataClient {
 
         last_quotes.insert(instrument_id, quote);
 
-        if let Err(e) = sender.send(DataEvent::Data(Data::Quote(quote))) {
+        if let Err(e) = sender.send(DataEvent::BookQuote(quote, state.live_sequence())) {
             log::error!("Failed to send quote: {e}");
         }
     }
@@ -1235,6 +1269,90 @@ pub(crate) mod tests {
         assert!(client.is_disconnected());
     }
 
+    #[test]
+    fn futures_book_gap_revokes_depth_and_derived_quotes_until_a_replacement() {
+        let instrument = futures_instrument();
+        let id = instrument.id();
+        let instruments = Arc::new(AtomicMap::new());
+        instruments.insert(id, instrument);
+        let quotes = Arc::new(AtomicSet::new());
+        quotes.insert(id);
+        let books = Arc::new(AtomicSet::new());
+        books.insert(id);
+        let (sender, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<DataEvent> = sender.into();
+        let clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::new(1_700_000_000_000_000_000),
+        )));
+        let mut states = AHashMap::new();
+        let last_quotes = DashMap::new();
+        let sequence = Arc::new(AtomicU64::new(0));
+        let mut handle = |message| {
+            KrakenFuturesDataClient::handle_ws_message(
+                message,
+                &sender,
+                &instruments,
+                &quotes,
+                &books,
+                &mut states,
+                &last_quotes,
+                &sequence,
+                clock,
+            )
+        };
+        let mut snapshot: KrakenFuturesBookSnapshot = serde_json::from_str(include_str!(
+            "../../test_data/ws_futures_book_snapshot.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            handle(KrakenFuturesWsMessage::BookSnapshot(snapshot.clone())),
+            None
+        );
+        let DataEvent::BookQuote(initial, quote_sequence) = inbox.try_recv().unwrap() else {
+            panic!("expected BBO");
+        };
+        let DataEvent::Data(Data::BookDeltas(frame)) = inbox.try_recv().unwrap() else {
+            panic!("expected snapshot");
+        };
+        let depth_sequence = frame.live_sequence.as_ref().unwrap();
+        assert!(quote_sequence.same_sequence(depth_sequence));
+        assert!(quote_sequence.is_current());
+        assert_eq!(
+            handle(KrakenFuturesWsMessage::BookSnapshot(snapshot.clone())),
+            None
+        );
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(DataEvent::Data(Data::BookDeltas(_)))
+        ));
+        assert!(inbox.try_recv().is_err());
+        assert!(quote_sequence.is_current());
+
+        let mut delta: KrakenFuturesBookDelta =
+            serde_json::from_str(include_str!("../../test_data/ws_futures_book_delta.json"))
+                .unwrap();
+        delta.seq = snapshot.seq + 2;
+        assert_eq!(
+            handle(KrakenFuturesWsMessage::BookDelta(delta.clone())),
+            Some(id)
+        );
+        assert!(!quote_sequence.is_current());
+        assert!(!depth_sequence.is_current());
+        delta.seq += 1;
+        assert_eq!(handle(KrakenFuturesWsMessage::BookDelta(delta)), None);
+        assert!(inbox.try_recv().is_err());
+
+        snapshot.seq += 3;
+        assert_eq!(handle(KrakenFuturesWsMessage::BookSnapshot(snapshot)), None);
+        let DataEvent::BookQuote(recovered, generation) = inbox.try_recv().unwrap() else {
+            panic!("expected fresh BBO");
+        };
+        assert!(initial.has_same_bid_ask(&recovered));
+        assert!(generation.is_current());
+        assert!(!generation.same_sequence(&quote_sequence));
+    }
+
     #[rstest]
     #[case::bid_price(KrakenOrderSide::Buy, dec!(34893.0), dec!(6385))]
     #[case::ask_price(KrakenOrderSide::Sell, dec!(34911.0), dec!(20598))]
@@ -1337,7 +1455,7 @@ pub(crate) mod tests {
 
         while let Ok(event) = rx.try_recv() {
             match event {
-                DataEvent::Data(Data::Quote(quote)) => quotes.push(quote),
+                DataEvent::BookQuote(quote, _) => quotes.push(quote),
                 DataEvent::Data(Data::BookDeltas(deltas)) => book_deltas.push(*deltas),
                 other => panic!("Unexpected event: {other:?}"),
             }
@@ -1447,7 +1565,7 @@ pub(crate) mod tests {
 
         while let Ok(event) = rx.try_recv() {
             match event {
-                DataEvent::Data(Data::Quote(quote)) => quotes.push(quote),
+                DataEvent::BookQuote(quote, _) => quotes.push(quote),
                 DataEvent::Data(Data::BookDeltas(batch)) => deltas.push(*batch),
                 other => panic!("Unexpected event: {other:?}"),
             }
@@ -1601,7 +1719,7 @@ pub(crate) mod tests {
 
         while let Ok(event) = rx.try_recv() {
             match event {
-                DataEvent::Data(Data::Quote(quote)) => quotes.push(quote),
+                DataEvent::BookQuote(quote, _) => quotes.push(quote),
                 other => panic!("Unexpected event: {other:?}"),
             }
         }
@@ -1747,7 +1865,7 @@ pub(crate) mod tests {
 
         while let Ok(event) = rx.try_recv() {
             match event {
-                DataEvent::Data(Data::Quote(quote)) => quotes.push(quote),
+                DataEvent::BookQuote(quote, _) => quotes.push(quote),
                 DataEvent::Data(Data::BookDeltas(batch)) => deltas.push(*batch),
                 other => panic!("Unexpected event: {other:?}"),
             }

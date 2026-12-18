@@ -46,6 +46,8 @@ pub use execution::ExecutionReport;
 #[derive(Debug, Display)]
 pub enum DataEvent {
     Data(Data),
+    /// A top-of-book quote derived from a live, sequence-checked order book.
+    BookQuote(nautilus_model::data::QuoteTick, nautilus_model::data::LiveBookSequence),
     Response(DataResponse),
     RequestFailed(data::DataRequestFailed),
     ResponseEnvelope(data::DataResponseEnvelope),

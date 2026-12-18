@@ -504,6 +504,20 @@ impl VirtualTimer {
         }
     }
 
+    // Live fixed timers continue from the rounded first deadline, including sub-microsecond periods
+    #[cfg(feature = "live")]
+    pub(crate) fn align_live_schedule(&mut self, now: UnixNanos) {
+        if matches!(self.interval, TimerInterval::Fixed(_)) {
+            self.next_time_ns = crate::live::timer::normalize_start_time_ns(
+                self.next_time_ns.as_u64(),
+                now,
+                self.stop_time_ns,
+                &self.interval,
+            );
+            self.start_time_ns = self.next_time_ns;
+        }
+    }
+
     /// Returns the next time in UNIX nanoseconds when the timer will fire.
     #[must_use]
     pub const fn next_time_ns(&self) -> UnixNanos {

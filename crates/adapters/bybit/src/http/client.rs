@@ -83,7 +83,7 @@ use super::{
         BybitFundingParams, BybitFundingParamsBuilder, BybitInstrumentsInfoParams,
         BybitKlinesParams, BybitKlinesParamsBuilder, BybitNativeTpSlParams,
         BybitNoConvertRepayParamsBuilder, BybitOpenOrdersParamsBuilder,
-        BybitOrderHistoryParamsBuilder, BybitOrderbookParams, BybitOrderbookParamsBuilder,
+        BybitOrderHistoryParams, BybitOrderHistoryParamsBuilder, BybitOrderbookParams, BybitOrderbookParamsBuilder,
         BybitPlaceOrderParamsBuilder, BybitPositionListParams, BybitRepayParamsBuilder,
         BybitSetLeverageParamsBuilder, BybitSetMarginModeParamsBuilder, BybitSetTradingStopParams,
         BybitSubApiKeysParams, BybitSubMembersPageParams, BybitSwitchModeParamsBuilder,
@@ -1740,6 +1740,19 @@ impl BybitRawHttpClient {
         params: &BybitTickersParams,
     ) -> Result<T, BybitHttpError> {
         self.send_request(Method::GET, "/v5/market/tickers", Some(params), None, false)
+            .await
+    }
+
+    /// Fetches one page of authenticated order history without discarding any rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the response cannot be parsed.
+    pub async fn get_order_history(
+        &self,
+        params: &BybitOrderHistoryParams,
+    ) -> Result<BybitOrderHistoryResponse, BybitHttpError> {
+        self.send_request(Method::GET, BYBIT_ORDER_HISTORY, Some(params), None, true)
             .await
     }
 

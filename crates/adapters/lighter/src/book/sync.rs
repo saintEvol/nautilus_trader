@@ -135,9 +135,12 @@ impl BookSyncTracker {
 
             self.initial.remove(&market_index);
             self.snapshots_seen.insert(market_index);
+            let baseline = self.states.get(&market_index)
+                .map(|cached| cached.baseline.clone()).unwrap_or_default();
             self.states.insert(
                 market_index,
                 CachedOrderBook {
+                    baseline,
                     book: book.clone(),
                     timestamp,
                 },
@@ -147,9 +150,19 @@ impl BookSyncTracker {
             state.timestamp = timestamp;
         }
 
-        snapshot_messages.unwrap_or_else(|| {
+        let mut messages = snapshot_messages.unwrap_or_else(|| {
             self.order_book_messages(market_index, book, instrument, timestamp, false, ts_init)
-        })
+        });
+        if let Some(cached) = self.states.get(&market_index) {
+            for message in &mut messages {
+                if let NautilusWsMessage::Deltas(frame) = message {
+                    frame.live_sequence = Some(nautilus_model::data::LiveBookSequence::observe(
+                        &cached.baseline,
+                    ));
+                }
+            }
+        }
+        messages
     }
 
     pub(crate) fn clear_cached_order_book(&mut self, market_index: i64) {
@@ -195,7 +208,10 @@ impl BookSyncTracker {
         let cached = self.states.get(&market_index)?;
         match parse_ws_order_book_deltas(&cached.book, instrument, cached.timestamp, true, ts_init)
         {
-            Ok(deltas) => Some(NautilusWsMessage::Deltas(deltas)),
+            Ok(mut deltas) => {
+                deltas.live_sequence = Some(nautilus_model::data::LiveBookSequence::observe(&cached.baseline));
+                Some(NautilusWsMessage::Deltas(deltas))
+            }
             Err(e) => {
                 log::error!("Error parsing cached Lighter order_book deltas: {e}");
                 None
@@ -261,6 +277,7 @@ impl BookSyncTracker {
 #[derive(Debug)]
 pub(crate) struct CachedOrderBook {
     pub(crate) book: LighterWsOrderBook,
+    baseline: std::sync::Arc<()>,
     pub(crate) timestamp: u64,
 }
 

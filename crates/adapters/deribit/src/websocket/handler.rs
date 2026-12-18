@@ -2870,7 +2870,7 @@ impl DeribitWsFeedHandler {
 
         // Parse snapshots before accepting so a corrupt frame never completes an episode
         if book_msg.msg_type == DeribitBookMsgType::Snapshot {
-            let deltas = match parse_book_msg(&book_msg, instrument, ts_init) {
+            let mut deltas = match parse_book_msg(&book_msg, instrument, ts_init) {
                 Ok(deltas) => deltas,
                 Err(e) => {
                     log::error!(
@@ -2889,7 +2889,10 @@ impl DeribitWsFeedHandler {
                 book_msg.prev_change_id,
                 Instant::now(),
             ) {
-                BookSequenceOutcome::Accept => Some(NautilusWsMessage::Deltas(deltas)),
+                BookSequenceOutcome::Accept => {
+                    deltas.live_sequence = self.book_sync.live_sequence(&key);
+                    Some(NautilusWsMessage::Deltas(deltas))
+                }
                 BookSequenceOutcome::Suppress | BookSequenceOutcome::Recover => None,
             };
         }
@@ -2910,7 +2913,10 @@ impl DeribitWsFeedHandler {
         }
 
         match parse_book_msg(&book_msg, instrument, ts_init) {
-            Ok(deltas) => Some(NautilusWsMessage::Deltas(deltas)),
+            Ok(mut deltas) => {
+                deltas.live_sequence = self.book_sync.live_sequence(&key);
+                Some(NautilusWsMessage::Deltas(deltas))
+            }
             Err(e) => {
                 log::error!(
                     "Failed to parse book message for {}: {e}, requesting recovery",
@@ -3001,6 +3007,11 @@ impl DeribitWsFeedHandler {
         {
             return None;
         }
+
+        let deltas = deltas.map(|mut frame| {
+            frame.live_sequence = self.book_sync.live_sequence(&key);
+            frame
+        });
 
         if let Some(depth) = depth {
             if let Some(deltas) = deltas {

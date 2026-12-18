@@ -223,6 +223,7 @@ impl Cache {
         position: &Position,
         closed_cycles_pnl: Option<Money>,
     ) {
+        self.invalidate_ledger();
         self.position_snapshots.remove(&position.id);
         self.bump_position_snapshot_revision(position.id);
 
@@ -280,6 +281,7 @@ impl Cache {
         snapshot: Position,
         encoded: Option<Bytes>,
     ) {
+        self.invalidate_ledger();
         log::debug!("Snapshot {snapshot}");
 
         self.position_snapshots
@@ -327,6 +329,7 @@ impl Cache {
     /// snapshot frames, conflicts with an existing frame, or does not decode to the expected
     /// position snapshot.
     pub fn restore_snapshot_blob(&mut self, blob_ref: &str, blob: Bytes) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let (position_id, snapshot_index) = parse_position_snapshot_blob_ref(blob_ref)?;
         let restored = decode_position_snapshot_blob(&position_id, blob.as_ref())?;
 

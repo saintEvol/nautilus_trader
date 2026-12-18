@@ -804,6 +804,29 @@ impl KrakenFuturesWebSocketClient {
         Ok(())
     }
 
+    /// Restart the wire book without changing the logical quote and depth references.
+    pub(crate) async fn refresh_book(&self, symbol: Symbol) -> Result<(), KrakenWsError> {
+        let commands = self.cmd_tx.read().await;
+        let desired = self.subscription_payloads.read().await;
+        let Some(subscribe) = desired.get(&format!("book:{symbol}")) else {
+            return Ok(());
+        };
+        let request = KrakenFuturesRequest {
+            event: KrakenFuturesEvent::Unsubscribe,
+            feed: KrakenFuturesFeed::Book,
+            product_ids: vec![symbol.to_string()],
+        };
+        let payload = SecretString::from(
+            serde_json::to_string(&request).map_err(|error| KrakenWsError::JsonError(error.to_string()))?,
+        );
+        let epoch = self.subscription_epoch.load(Ordering::Acquire);
+        commands.send(FuturesHandlerCommand::Unsubscribe { payload, epoch })
+            .and_then(|()| commands.send(FuturesHandlerCommand::Subscribe {
+                payload: subscribe.clone(), epoch,
+            }))
+            .map_err(|error| KrakenWsError::ChannelError(error.to_string()))
+    }
+
     async fn maybe_unsubscribe_book(&self, symbol: Symbol) -> Result<(), KrakenWsError> {
         let book_key = format!("book:{symbol}");
 

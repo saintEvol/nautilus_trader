@@ -65,6 +65,8 @@ pub struct OrderBook {
     pub sequence: u64,
     /// The timestamp of the last event applied to the order book.
     pub ts_last: UnixNanos,
+    /// Acquisition time of the complete baseline applied by this consumer.
+    pub snapshot_received: Option<UnixNanos>,
     /// The current count of updates applied to the order book.
     pub update_count: u64,
     pub(crate) bids: BookLadder,
@@ -101,6 +103,7 @@ impl OrderBook {
             book_type,
             sequence: 0,
             ts_last: UnixNanos::default(),
+            snapshot_received: None,
             update_count: 0,
             bids: BookLadder::new(OrderSide::Buy, book_type),
             asks: BookLadder::new(OrderSide::Sell, book_type),
@@ -136,6 +139,7 @@ impl OrderBook {
         self.asks.clear();
         self.sequence = 0;
         self.ts_last = UnixNanos::default();
+        self.snapshot_received = None;
         self.update_count = 0;
     }
 
@@ -205,6 +209,7 @@ impl OrderBook {
     }
 
     fn clear_with_flags(&mut self, sequence: u64, ts_event: UnixNanos, flags: u8) {
+        self.snapshot_received = None;
         self.bids.clear();
         self.asks.clear();
         self.increment(sequence, ts_event, flags);
@@ -464,6 +469,14 @@ impl OrderBook {
             self.apply_delta_inner(delta)?;
         }
 
+        if deltas
+            .deltas
+            .first()
+            .is_some_and(|delta| delta.action == BookAction::Clear)
+            && RecordFlag::F_LAST.matches(deltas.flags)
+        {
+            self.snapshot_received = Some(deltas.ts_init);
+        }
         Ok(())
     }
 
@@ -640,6 +653,7 @@ impl OrderBook {
         // the existing single warning is already the one-per-rebuild signal
         self.increment(depth.sequence, depth.ts_event, 0);
 
+        self.snapshot_received = Some(depth.ts_init);
         Ok(())
     }
 
@@ -835,6 +849,7 @@ impl OrderBook {
         let mut filtered_book = Self::new(self.instrument_id, self.book_type);
         filtered_book.sequence = self.sequence;
         filtered_book.ts_last = self.ts_last;
+        filtered_book.snapshot_received = self.snapshot_received;
 
         let sequence = self.sequence;
         let ts_event = self.ts_last;

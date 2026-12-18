@@ -284,7 +284,7 @@ struct ChecksumMismatch {
 /// Checksum validation is fixed at construction from the client configuration.
 #[derive(Debug)]
 pub(crate) struct L2BookState {
-    pub(crate) books: AHashMap<InstrumentId, OrderBook>,
+    pub(crate) books: AHashMap<InstrumentId, (OrderBook, Arc<()>)>,
     validate_checksum: bool,
     /// Instruments already warned about frames that arrive with no recorded subscription, so a
     /// stream in that state logs once rather than per frame.
@@ -682,10 +682,17 @@ impl L2BookState {
             }
         }
 
-        self.books.insert(instrument_id, shadow);
+        let owner = self
+            .books
+            .get(&instrument_id)
+            .map(|(_, owner)| owner.clone())
+            .unwrap_or_default();
         set_last_delta_flag(&mut deltas);
+        let mut frame = OrderBookDeltas::new(instrument_id, deltas);
+        frame.live_sequence = Some(nautilus_model::data::LiveBookSequence::observe(&owner));
+        self.books.insert(instrument_id, (shadow, owner));
         Ok(L2BookOutcome {
-            deltas: Some((OrderBookDeltas::new(instrument_id, deltas), next_sequence)),
+            deltas: Some((frame, next_sequence)),
             resync: None,
         })
     }
@@ -710,7 +717,7 @@ impl L2BookState {
 
         let mut deltas = parse_book_deltas(book, instrument, sequence, false, ts_init)?;
 
-        let Some(book_state) = self.books.get_mut(&instrument_id) else {
+        let Some((book_state, owner)) = self.books.get_mut(&instrument_id) else {
             // A stream opens with its snapshot, so an update with no book has nothing to apply
             // to; applying it to an empty book would build a book the venue does not hold.
             log::debug!(
@@ -720,6 +727,7 @@ impl L2BookState {
             self.arm_snapshot_wait(instrument_id, subscription.generation, ts_init);
             return Ok(L2BookOutcome::default());
         };
+        let live_sequence = nautilus_model::data::LiveBookSequence::observe(owner);
 
         if deltas.is_empty() {
             return Ok(L2BookOutcome::default());
@@ -776,8 +784,10 @@ impl L2BookState {
         }
 
         set_last_delta_flag(&mut deltas);
+        let mut frame = OrderBookDeltas::new(instrument_id, deltas);
+        frame.live_sequence = Some(live_sequence);
         Ok(L2BookOutcome {
-            deltas: Some((OrderBookDeltas::new(instrument_id, deltas), next_sequence)),
+            deltas: Some((frame, next_sequence)),
             resync: None,
         })
     }
@@ -937,10 +947,9 @@ pub(crate) fn clear_deltas(
     let mut clear = OrderBookDelta::clear(instrument_id, sequence, ts_event, ts_init);
     clear.flags |= RecordFlag::F_LAST as u8;
 
-    (
-        OrderBookDeltas::new(instrument_id, vec![clear]),
-        sequence + 1,
-    )
+    let mut deltas = OrderBookDeltas::new(instrument_id, vec![clear]);
+    deltas.live_sequence = Some(nautilus_model::data::LiveBookSequence::retired());
+    (deltas, sequence + 1)
 }
 
 /// Computes Kraken's `book` checksum over the top ten levels of each side of `book`.
@@ -1194,7 +1203,7 @@ mod tests {
         );
         let (deltas, _) = outcome.deltas.expect("snapshot deltas");
         assert_eq!(deltas.deltas.len(), 21);
-        let book = &state.books[&instrument.id()];
+        let book = &state.books[&instrument.id()].0;
         let (mut buffer, mut scratch) = (String::new(), String::new());
         assert_eq!(
             compute_checksum(book, 1, 8, &mut buffer, &mut scratch),
@@ -2777,7 +2786,7 @@ mod tests {
         feed(&mut state, &instrument, &depths, 0, TS);
         let (mut buffer, mut scratch) = (String::new(), String::new());
         let before = compute_checksum(
-            &state.books[&instrument_id],
+            &state.books[&instrument_id].0,
             1,
             8,
             &mut buffer,
@@ -2791,7 +2800,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             compute_checksum(
-                &state.books[&instrument_id],
+                &state.books[&instrument_id].0,
                 1,
                 8,
                 &mut buffer,

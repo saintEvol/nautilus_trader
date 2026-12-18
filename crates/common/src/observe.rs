@@ -80,6 +80,8 @@ pub struct MessageObservation<'a> {
     /// Whether the message is actually processed (`false` only where a drain
     /// path explicitly discards it — reconstruction must see both facts).
     pub executed: bool,
+    /// The node's clock at input dispatch, independent of archive wall time.
+    pub engine_time: Option<nautilus_core::UnixNanos>,
     /// The message as [`DispatchMessage`](super::DispatchMessage)`<T>` for the
     /// branch's concrete `T`; implementations downcast to read identity fields.
     pub message: &'a dyn Any,
@@ -118,6 +120,9 @@ pub enum LoopObservation {
     },
 }
 
+mod execution_route;
+pub use execution_route::ExecutionRoute;
+
 /// Synchronous observer installed at the node's dispatch layer.
 pub trait DispatchObserver: std::fmt::Debug + Send + Sync {
     /// Called on the node thread immediately before a received message is
@@ -126,4 +131,24 @@ pub trait DispatchObserver: std::fmt::Debug + Send + Sync {
 
     /// Called on the node thread for loop-level facts. See [`LoopObservation`].
     fn observe_loop(&self, observation: LoopObservation);
+
+    /// Request an idle notification after the current dispatch and its callbacks drain.
+    fn notify_when_idle(&self) -> bool {
+        false
+    }
+
+    /// Observes the cache after all dispatch queues and callbacks have drained.
+    fn observe_idle(&self, _cache: &crate::cache::Cache) {}
+
+    /// Native state after startup reconciliation, before the strategy starts.
+    fn observe_opening(&self, _cache: &crate::cache::Cache, _stamp: nautilus_core::UnixNanos, _routes: Vec<ExecutionRoute>) {}
+
+    /// The original running trader is about to stop.
+    fn observe_stopping(&self, _stamp: nautilus_core::UnixNanos) {}
+
+    /// The native stop and the final channel drain have completed.
+    fn observe_final(&self, _cache: &crate::cache::Cache, _succeeded: bool) {}
+
+    /// Native state at a drained event-loop boundary.
+    fn observe_checkpoint(&self, _cache: &crate::cache::Cache) {}
 }

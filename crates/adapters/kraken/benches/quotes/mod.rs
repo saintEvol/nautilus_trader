@@ -28,7 +28,7 @@ struct QuoteStream {
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     quotes_subscribed: Arc<AtomicSet<InstrumentId>>,
     deltas_subscribed: Arc<AtomicSet<InstrumentId>>,
-    books: AHashMap<InstrumentId, OrderBook>,
+    books: AHashMap<InstrumentId, FuturesLiveBook>,
     quotes: DashMap<InstrumentId, QuoteTick>,
     sequence: Arc<AtomicU64>,
     clock: &'static AtomicTime,
@@ -44,6 +44,7 @@ pub(crate) fn bench_quotes(c: &mut Criterion) {
     let mut group = c.benchmark_group("kraken/futures_book_quotes");
     group.throughput(Throughput::Elements(MESSAGE_COUNT as u64));
 
+    let clock: &'static AtomicTime = Box::leak(Box::new(AtomicTime::new(false, UnixNanos::new(1))));
     for (name, quotes, deltas, changed) in [
         ("depth_only", true, false, false),
         ("top_changed", true, false, true),
@@ -69,7 +70,7 @@ pub(crate) fn bench_quotes(c: &mut Criterion) {
             })
             .collect();
 
-        let mut stream = QuoteStream::new(instrument.clone(), quotes, deltas);
+        let mut stream = QuoteStream::new(instrument.clone(), quotes, deltas, clock);
         stream.handle(KrakenFuturesWsMessage::BookSnapshot(initial.clone()));
         assert_eq!(stream.drain(), (usize::from(quotes), usize::from(deltas)));
         assert_eq!(
@@ -91,7 +92,7 @@ pub(crate) fn bench_quotes(c: &mut Criterion) {
             timestamp,
             timestamp,
         );
-        let book = stream.books.get(&instrument_id).unwrap();
+        let book = &stream.books.get(&instrument_id).unwrap().book;
         assert_eq!(
             (
                 book.best_bid_price(),
@@ -111,11 +112,17 @@ pub(crate) fn bench_quotes(c: &mut Criterion) {
             quotes.then_some(expected)
         );
 
-        // Include wire conversion, book application, deduplication, dispatch, and draining
+        // Start each measured batch at the same wire sequence.
         group.bench_function(name, |b| {
             b.iter_batched_ref(
-                || messages.clone(),
-                |messages| black_box(stream.run(black_box(messages))),
+                || {
+                    clock.set_time(UnixNanos::new(1));
+                    let mut stream = QuoteStream::new(instrument.clone(), quotes, deltas, clock);
+                    stream.handle(KrakenFuturesWsMessage::BookSnapshot(initial.clone()));
+                    stream.drain();
+                    (stream, messages.clone())
+                },
+                |(stream, messages)| black_box(stream.run(black_box(messages))),
                 BatchSize::SmallInput,
             );
         });
@@ -155,11 +162,12 @@ pub(crate) fn bench_snapshots(c: &mut Criterion) {
             .collect();
 
         let messages = vec![KrakenFuturesWsMessage::BookSnapshot(snapshot.clone()); MESSAGE_COUNT];
-        let mut stream = QuoteStream::new(instrument.clone(), true, true);
+        let clock = Box::leak(Box::new(AtomicTime::new(false, UnixNanos::new(1))));
+        let mut stream = QuoteStream::new(instrument.clone(), true, true, clock);
         stream.handle(KrakenFuturesWsMessage::BookSnapshot(snapshot));
         assert_eq!(stream.drain(), (1, 1));
         assert_eq!(stream.run(&mut messages.clone()), (0, MESSAGE_COUNT));
-        let book = stream.books.get(&instrument_id).unwrap();
+        let book = &stream.books.get(&instrument_id).unwrap().book;
         assert_eq!(
             (book.bids(None).count(), book.asks(None).count()),
             (depth, depth)
@@ -194,7 +202,7 @@ pub(crate) fn bench_snapshots(c: &mut Criterion) {
 }
 
 impl QuoteStream {
-    fn new(instrument: InstrumentAny, quotes: bool, deltas: bool) -> Self {
+    fn new(instrument: InstrumentAny, quotes: bool, deltas: bool, clock: &'static AtomicTime) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let instrument_id = instrument.id();
         let instruments = Arc::new(AtomicMap::new());
@@ -218,7 +226,7 @@ impl QuoteStream {
             books: AHashMap::new(),
             quotes: DashMap::new(),
             sequence: Arc::new(AtomicU64::new(0)),
-            clock: Box::leak(Box::new(AtomicTime::new(false, UnixNanos::new(1)))),
+            clock,
         }
     }
 
@@ -251,7 +259,7 @@ impl QuoteStream {
 
         while let Ok(event) = self.receiver.try_recv() {
             match event {
-                DataEvent::Data(Data::Quote(quote)) => {
+                DataEvent::BookQuote(quote, _) => {
                     black_box(quote);
                     quotes += 1;
                 }

@@ -158,6 +158,8 @@ pub struct Cache {
     default_client_id: Option<ClientId>,
     external_data_clients: AHashSet<ClientId>,
     external_exec_clients: AHashSet<ClientId>,
+    ledger_revision: u64,
+    checkpoint_orders: RefCell<Option<(u64, AHashSet<ClientOrderId>)>>,
     accounts: AHashMap<AccountId, SharedCell<AccountAny>>,
     orders: AHashMap<ClientOrderId, SharedCell<OrderAny>>,
     orders_dispatched: AHashSet<ClientOrderId>,
@@ -274,6 +276,8 @@ impl Cache {
             default_client_id: None,
             external_data_clients: AHashSet::new(),
             external_exec_clients: AHashSet::new(),
+            ledger_revision: 0,
+            checkpoint_orders: RefCell::new(None),
             accounts: AHashMap::new(),
             orders: AHashMap::new(),
             orders_dispatched: AHashSet::new(),
@@ -395,6 +399,48 @@ impl Cache {
         );
 
         Ok(())
+    }
+
+    /// Revision of the native account, order, position and position-history state.
+    /// A write borrow invalidates a checkpoint even when its caller elects not to mutate.
+    pub fn ledger_revision(&self) -> u64 {
+        self.ledger_revision
+    }
+
+    fn invalidate_ledger(&mut self) {
+        self.ledger_revision = self.ledger_revision.wrapping_add(1);
+    }
+
+    /// Returns the number of distinct orders awaiting checkpoint preparation.
+    #[must_use]
+    pub fn pending_checkpoint_orders(&self) -> usize {
+        self.checkpoint_orders
+            .borrow()
+            .as_ref()
+            .map_or(0, |(_, orders)| orders.len())
+    }
+
+    /// Returns IDs written or removed since the caller's previous ledger checkpoint.
+    ///
+    /// Tracking starts on first use. A missing or different baseline requires the
+    /// caller to read all orders, including after a bulk reload or an index rebuild.
+    /// The returned set is unordered and only identifies which orders to read.
+    #[must_use]
+    pub fn take_checkpoint_order_changes(
+        &self,
+        previous: Option<u64>,
+    ) -> Option<AHashSet<ClientOrderId>> {
+        let (revision, changed) = self
+            .checkpoint_orders
+            .replace(Some((self.ledger_revision, AHashSet::new())))?;
+
+        (previous == Some(revision)).then_some(changed)
+    }
+
+    fn mark_checkpoint_order(&mut self, id: ClientOrderId) {
+        if let Some((_, changed)) = self.checkpoint_orders.get_mut() {
+            changed.insert(id);
+        }
     }
 
     /// Returns the account ID registered for the execution client `client_id`.
@@ -532,6 +578,8 @@ impl Cache {
     /// Returns an error if loading cache data fails or a loaded yield curve fails
     /// [`YieldCurve::validate`].
     pub async fn cache_all(&mut self) -> anyhow::Result<()> {
+        *self.checkpoint_orders.get_mut() = None;
+        self.invalidate_ledger();
         let mut cache_map = match &self.database {
             Some(db) => db.load_all().await?,
             None => CacheMap::default(),
@@ -640,6 +688,7 @@ impl Cache {
     ///
     /// Returns an error if loading accounts cache fails.
     pub async fn cache_accounts(&mut self) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         self.accounts = match &mut self.database {
             Some(db) => db
                 .load_accounts()
@@ -663,6 +712,8 @@ impl Cache {
     ///
     /// Returns an error if loading orders cache fails.
     pub async fn cache_orders(&mut self) -> anyhow::Result<()> {
+        *self.checkpoint_orders.get_mut() = None;
+        self.invalidate_ledger();
         self.orders = match &mut self.database {
             Some(db) => db
                 .load_orders()
@@ -708,6 +759,7 @@ impl Cache {
     ///
     /// Returns an error if loading positions cache fails.
     pub async fn cache_positions(&mut self) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         self.positions = match &mut self.database {
             Some(db) => db
                 .load_positions()
@@ -752,6 +804,8 @@ impl Cache {
     /// To discard independently maintained index state, call [`Self::clear_index`] before
     /// reloading entities.
     pub fn build_index(&mut self) {
+        self.invalidate_ledger();
+        *self.checkpoint_orders.get_mut() = None;
         log::debug!("Building index");
 
         self.index.clear_entities();
@@ -1843,6 +1897,8 @@ impl Cache {
     ///
     /// Returns whether the order was purged, so a skipped purge leaves its aliases intact.
     fn purge_order_except_aliases(&mut self, client_order_id: ClientOrderId) -> bool {
+        self.invalidate_ledger();
+        self.mark_checkpoint_order(client_order_id);
         struct OrderDetails {
             is_open: bool,
             instrument_id: InstrumentId,
@@ -2088,6 +2144,7 @@ impl Cache {
         position_id: PositionId,
         purge_from_database: bool,
     ) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         // Keep the cell alive during index cleanup without cloning position history
         let position_cell = self.positions.get(&position_id).cloned();
         let position = position_cell.as_ref().map(|cell| cell.borrow());
@@ -2338,6 +2395,7 @@ impl Cache {
         lookback_secs: u64,
         purge_from_database: bool,
     ) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         log::debug!(
             "Purging account events{}",
             if lookback_secs > 0 {
@@ -2403,6 +2461,8 @@ impl Cache {
 
     /// Clears the caches index.
     pub fn clear_index(&mut self) {
+        self.invalidate_ledger();
+        *self.checkpoint_orders.get_mut() = None;
         self.index.clear();
         log::debug!("Cleared index");
     }
@@ -2415,6 +2475,8 @@ impl Cache {
     /// and execution client account, route, and external client registrations are retained so
     /// registered strategy and client routing remain configured across resets.
     pub fn reset(&mut self) {
+        *self.checkpoint_orders.get_mut() = None;
+        self.invalidate_ledger();
         log::debug!("Resetting cache");
 
         self.general.clear();
@@ -3161,6 +3223,7 @@ impl Cache {
     /// Returns an error if a referenced currency conflicts with existing state or the backing
     /// reports a DeFi currency integrity error.
     pub fn add_account(&mut self, account: AccountAny) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         log::debug!("Adding `Account` {}", account.id());
 
         self.add_account_currencies(&account)?;
@@ -3194,12 +3257,20 @@ impl Cache {
     ) -> anyhow::Result<()> {
         self.validate_venue_order_id_claim(client_order_id, venue_order_id, overwrite)?;
 
-        self.index
-            .client_order_ids
-            .insert(*client_order_id, *venue_order_id);
-        self.index
-            .venue_order_ids
-            .insert(*venue_order_id, *client_order_id);
+        // Refreshes on order events revisit existing mappings. Use a lookup for
+        // replacements so a full table only grows when an actual ID is added.
+        if let Some(current) = self.index.client_order_ids.get_mut(client_order_id) {
+            *current = *venue_order_id;
+        } else {
+            self.index
+                .client_order_ids
+                .insert(*client_order_id, *venue_order_id);
+        }
+        if !self.index.venue_order_ids.contains_key(venue_order_id) {
+            self.index
+                .venue_order_ids
+                .insert(*venue_order_id, *client_order_id);
+        }
 
         Ok(())
     }
@@ -3295,9 +3366,11 @@ impl Cache {
         client_id: Option<ClientId>,
         replace_existing: bool,
     ) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let instrument_id = order.instrument_id();
         let venue = instrument_id.venue;
         let client_order_id = order.client_order_id();
+        self.mark_checkpoint_order(client_order_id);
         let strategy_id = order.strategy_id();
         let exec_algorithm_id = order.exec_algorithm_id();
         let exec_spawn_id = order.exec_spawn_id();
@@ -3858,6 +3931,7 @@ impl Cache {
     // with the parent updated and some children un-updated. This pass re-applies any missing
     // assignments after load.
     fn assign_position_ids_to_contingencies(&mut self) {
+        self.invalidate_ledger();
         let mut assignments: Vec<(PositionId, ClientOrderId)> = Vec::new();
 
         for parent_order_cell in self.orders.values() {
@@ -3887,6 +3961,7 @@ impl Cache {
         }
 
         for (position_id, client_order_id) in assignments {
+            self.mark_checkpoint_order(client_order_id);
             let Some((venue, strategy_id)) = self.orders.get(&client_order_id).map(|order_cell| {
                 let mut contingent = order_cell.borrow_mut();
                 contingent.set_position_id(Some(position_id));
@@ -3969,6 +4044,7 @@ impl Cache {
         index_order: bool,
         carry_replay_state: bool,
     ) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let oms_type = resolve_position_oms(&position, oms_type);
 
         // Validate and serialize the OMS entry up front: both are construction failures, and
@@ -4082,6 +4158,7 @@ impl Cache {
     /// Returns an error if a referenced currency conflicts with existing state or the backing
     /// reports a DeFi currency integrity error.
     pub fn update_account(&mut self, account: &AccountAny) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let account_id = account.id();
         match self.accounts.get(&account_id) {
             Some(account_cell) => *account_cell.borrow_mut() = account.clone(),
@@ -4114,6 +4191,7 @@ impl Cache {
     /// `None`.
     #[must_use]
     pub fn take_account(&mut self, account_id: &AccountId) -> Option<AccountAny> {
+        self.invalidate_ledger();
         let cell = self.accounts.remove(account_id)?;
         let rc: Rc<RefCell<AccountAny>> = cell.into();
 
@@ -4131,6 +4209,7 @@ impl Cache {
 
     /// Caches the `account` in memory without updating the database.
     pub fn cache_account_owned(&mut self, account: AccountAny) {
+        self.invalidate_ledger();
         let account_id = account.id();
         self.index.add_venue_account(account_id);
         match self.accounts.get(&account_id) {
@@ -4188,6 +4267,7 @@ impl Cache {
     /// Returns an error if the account rejects the event, a currency conflicts with existing state,
     /// or the backing reports a DeFi currency integrity error.
     pub fn update_account_state(&mut self, event: &AccountState) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let Some(cell) = self.accounts.get(&event.account_id) else {
             return self.add_account(AccountAny::from_events(std::slice::from_ref(event))?);
         };
@@ -4226,7 +4306,9 @@ impl Cache {
     /// Returns an error if validating the replacement or its index ownership fails, or the backing
     /// reports a DeFi currency integrity error.
     pub fn replace_order(&mut self, order: &OrderAny) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let client_order_id = order.client_order_id();
+        self.mark_checkpoint_order(client_order_id);
         if let Some(venue_order_id) = order.venue_order_id() {
             self.validate_venue_order_id_ownership(&client_order_id, &venue_order_id)?;
         }
@@ -4256,6 +4338,7 @@ impl Cache {
     /// - The order claims another order's venue order ID.
     /// - The backing reports a DeFi currency integrity error.
     pub fn update_order(&mut self, event: &OrderEventAny) -> anyhow::Result<OrderAny> {
+        self.invalidate_ledger();
         let event_client_order_id = event.client_order_id();
         let client_order_id = if self.order_exists(&event_client_order_id) {
             event_client_order_id
@@ -4289,6 +4372,7 @@ impl Cache {
         }
 
         *order_cell.borrow_mut() = snapshot.clone();
+        self.mark_checkpoint_order(client_order_id);
 
         if matches!(event, OrderEventAny::FillVoided(_)) {
             self.reindex_hedging_position(client_order_id);
@@ -4351,13 +4435,13 @@ impl Cache {
             self.index.orders_emulated.remove(&client_order_id);
         }
 
-        // Update account orders index when account_id becomes available
+        // Update account membership when it becomes known. Duplicate insertion
+        // can grow the hash set at capacity even though membership is unchanged.
         if let Some(account_id) = order.account_id() {
-            self.index
-                .account_orders
-                .entry(account_id)
-                .or_default()
-                .insert(client_order_id);
+            let orders = self.index.account_orders.entry(account_id).or_default();
+            if !orders.contains(&client_order_id) {
+                orders.insert(client_order_id);
+            }
         }
 
         // Update own book
@@ -4413,6 +4497,7 @@ impl Cache {
     /// Returns an error if the position is not already held in the cache or the backing reports a
     /// DeFi currency integrity error.
     pub fn update_position(&mut self, position: &Position) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let Some(position_cell) = self.positions.get(&position.id).cloned() else {
             anyhow::bail!("Cannot update position {}: not found in cache", position.id);
         };
@@ -4459,6 +4544,7 @@ impl Cache {
         position_id: PositionId,
         fill: &OrderFilled,
     ) -> anyhow::Result<Position> {
+        self.invalidate_ledger();
         let Some(position_cell) = self.positions.get(&position_id).cloned() else {
             anyhow::bail!("Cannot update position {position_id}: not found in cache");
         };
@@ -4507,6 +4593,7 @@ impl Cache {
         position_id: PositionId,
         adjustment: PositionAdjusted,
     ) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let Some(position_cell) = self.positions.get(&position_id).cloned() else {
             anyhow::bail!("Cannot update position {position_id}: not found in cache");
         };
@@ -4536,6 +4623,7 @@ impl Cache {
     /// Returns an error if the position is missing, the adjustment cannot be reverted, or the backing
     /// reports a DeFi currency integrity error.
     pub fn revert_position_adjustment(&mut self, prior: &Position) -> anyhow::Result<()> {
+        self.invalidate_ledger();
         let Some(position_cell) = self.positions.get(&prior.id).cloned() else {
             anyhow::bail!("Cannot revert position {}: not found in cache", prior.id);
         };
@@ -4569,6 +4657,7 @@ impl Cache {
         position_id: PositionId,
         close: InstrumentClose,
     ) -> anyhow::Result<Position> {
+        self.invalidate_ledger();
         let Some(position_cell) = self.positions.get(&position_id).cloned() else {
             anyhow::bail!("Cannot update position {position_id}: not found in cache");
         };
@@ -5637,6 +5726,8 @@ impl Cache {
     /// may re-enter the same order.
     #[must_use]
     pub fn order_mut(&mut self, client_order_id: &ClientOrderId) -> Option<OrderRefMut<'_>> {
+        self.invalidate_ledger();
+        self.mark_checkpoint_order(*client_order_id);
         self.orders
             .get(client_order_id)
             .map(|order_cell| OrderRefMut::new(order_cell.borrow_mut()))
@@ -6424,6 +6515,7 @@ impl Cache {
     /// that may re-enter the same position.
     #[must_use]
     pub fn position_mut(&mut self, position_id: &PositionId) -> Option<PositionRefMut<'_>> {
+        self.invalidate_ledger();
         self.positions
             .get(position_id)
             .map(|position_cell| PositionRefMut::new(position_cell.borrow_mut()))
@@ -7836,6 +7928,7 @@ impl Cache {
     /// that may re-enter the same account.
     #[must_use]
     pub fn account_mut(&mut self, account_id: &AccountId) -> Option<AccountRefMut<'_>> {
+        self.invalidate_ledger();
         self.accounts
             .get(account_id)
             .map(|account_cell| AccountRefMut::new(account_cell.borrow_mut()))

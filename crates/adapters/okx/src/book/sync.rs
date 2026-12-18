@@ -76,53 +76,99 @@ impl BookSyncTracker {
         self.books.lock().clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn record_snapshot_if_subscribed(
         &self,
         book_channels: &AtomicMap<InstrumentId, OKXBookChannel>,
         instrument_id: InstrumentId,
         now: Instant,
     ) -> bool {
-        book_channels.contains_key(&instrument_id) && self.record_snapshot(instrument_id, now)
+        self.accept_snapshot_frame(book_channels, instrument_id, now)
+            .is_some()
     }
 
-    // Unsequenced snapshot channels replace the whole book on every frame
+    pub(crate) fn accept_snapshot_frame(
+        &self,
+        book_channels: &AtomicMap<InstrumentId, OKXBookChannel>,
+        instrument_id: InstrumentId,
+        now: Instant,
+    ) -> Option<nautilus_model::data::LiveBookSequence> {
+        if !book_channels.contains_key(&instrument_id) {
+            return None;
+        }
+        self.accept_unsequenced_snapshot(instrument_id, now)
+    }
+
+    fn accept_unsequenced_snapshot(
+        &self,
+        instrument_id: InstrumentId,
+        now: Instant,
+    ) -> Option<nautilus_model::data::LiveBookSequence> {
+        let mut books = self.books.lock();
+        let book = books.entry(instrument_id).or_insert_with(|| Book::new(now));
+        if !book.accept_snapshot(None, now) {
+            return None;
+        }
+        book.live_sequence()
+    }
+
+    #[cfg(test)]
     fn record_snapshot(&self, instrument_id: InstrumentId, now: Instant) -> bool {
-        self.books
-            .lock()
-            .entry(instrument_id)
-            .or_insert_with(|| Book::new(now))
-            .accept_snapshot(None, now)
+        self.accept_unsequenced_snapshot(instrument_id, now)
+            .is_some()
     }
 
-    pub(crate) fn validate_sequence_if_subscribed(
+    pub(crate) fn validate_frame_if_subscribed(
         &self,
         book_channels: &AtomicMap<InstrumentId, OKXBookChannel>,
         instrument_id: InstrumentId,
         is_snapshot: bool,
         sequences: &[(Option<i64>, u64)],
         now: Instant,
-    ) -> BookSequenceOutcome {
+    ) -> (
+        BookSequenceOutcome,
+        Option<nautilus_model::data::LiveBookSequence>,
+    ) {
         if !book_channels.contains_key(&instrument_id) {
-            return BookSequenceOutcome::Suppress;
+            return (BookSequenceOutcome::Suppress, None);
         }
-
-        self.validate_sequence(instrument_id, is_snapshot, sequences, now)
+        self.validate_frame(instrument_id, is_snapshot, sequences, now)
     }
 
-    pub(crate) fn validate_sequence(
+    fn validate_frame(
         &self,
         instrument_id: InstrumentId,
         is_snapshot: bool,
         sequences: &[(Option<i64>, u64)],
         now: Instant,
-    ) -> BookSequenceOutcome {
+    ) -> (
+        BookSequenceOutcome,
+        Option<nautilus_model::data::LiveBookSequence>,
+    ) {
         let Some(&(_, final_seq_id)) = sequences.last() else {
-            return BookSequenceOutcome::Suppress;
+            return (BookSequenceOutcome::Suppress, None);
         };
-
         let mut books = self.books.lock();
         let book = books.entry(instrument_id).or_insert_with(|| Book::new(now));
+        let outcome = Self::validate_book(
+            book,
+            instrument_id,
+            is_snapshot,
+            sequences,
+            final_seq_id,
+            now,
+        );
+        (outcome, book.live_sequence())
+    }
 
+    fn validate_book(
+        book: &mut Book,
+        instrument_id: InstrumentId,
+        is_snapshot: bool,
+        sequences: &[(Option<i64>, u64)],
+        final_seq_id: u64,
+        now: Instant,
+    ) -> BookSequenceOutcome {
         if book.is_send_pending() {
             return BookSequenceOutcome::Suppress;
         }

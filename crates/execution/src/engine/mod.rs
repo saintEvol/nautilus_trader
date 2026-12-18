@@ -554,6 +554,28 @@ impl ExecutionEngine {
     }
 
     #[must_use]
+    /// Capture the routes actually installed in this engine for offline replay.
+    pub fn recording_routes(&self) -> Vec<nautilus_common::live::observe::ExecutionRoute> {
+        let mut known_venues: Vec<_> = self.routing_map.keys().copied()
+            .chain(self.clients.values().map(|adapter| adapter.client.venue()))
+            .chain(self.cache.borrow().instrument_ids(None).into_iter().map(|id| id.venue))
+            .collect();
+        known_venues.sort();
+        known_venues.dedup();
+        let mut routes: Vec<_> = self.clients.iter().map(|(id, adapter)| {
+            let mut venues: Vec<_> = self.routing_map.iter().filter_map(|(venue, client)| (client == id).then_some(*venue)).collect();
+            venues.sort();
+            nautilus_common::live::observe::ExecutionRoute {
+                client_id: *id, account_id: adapter.client.account_id(),
+                venue: adapter.client.venue(), oms_type: adapter.client.oms_type(), venues,
+                order_venues: known_venues.iter().copied().filter(|venue| adapter.client.handles_order_venue(*venue)).collect(),
+                default: self.default_client_id == Some(*id),
+            }
+        }).collect();
+        routes.sort_by_key(|route| route.client_id);
+        routes
+    }
+
     /// Returns all registered execution client IDs.
     pub fn client_ids(&self) -> Vec<ClientId> {
         self.clients.keys().copied().collect()
@@ -2113,6 +2135,7 @@ impl ExecutionEngine {
                 phase: nautilus_common::live::observe::DispatchPhase::Running,
                 branch: nautilus_common::live::observe::DispatchBranch::ExecCommand,
                 executed: true,
+                engine_time: None,
                 message: &command,
             });
         }

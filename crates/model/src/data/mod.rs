@@ -31,6 +31,7 @@ pub mod deltas;
 pub mod depth;
 pub mod funding;
 pub mod greeks;
+mod live_book_sequence;
 pub mod option_chain;
 pub mod order;
 pub mod prices;
@@ -83,6 +84,7 @@ pub use greeks::{
     BlackScholesGreeksResult, GreeksData, HasGreeks, OptionGreekValues, PortfolioGreeks,
     YieldCurve, black_scholes_greeks, imply_vol_and_greeks, refine_vol_and_greeks,
 };
+pub use live_book_sequence::LiveBookSequence;
 pub use option_chain::{
     OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange, StrikeSearchProfile,
 };

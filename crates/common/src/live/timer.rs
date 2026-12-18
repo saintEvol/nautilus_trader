@@ -524,7 +524,7 @@ fn should_adjust_past_due_time(
         && !is_stop_boundary(observed_next, stop_time_ns)
 }
 
-fn normalize_start_time_ns(
+pub(crate) fn normalize_start_time_ns(
     observed_next: u64,
     now_ns: UnixNanos,
     stop_time_ns: Option<UnixNanos>,

@@ -9476,6 +9476,7 @@ fn test_apply_deltas_does_not_validate_children_constructed_literally() {
         2.into(),
     );
     let deltas = OrderBookDeltas {
+        live_sequence: None,
         instrument_id,
         deltas: vec![good_delta, foreign_delta],
         flags: 0,
@@ -9513,6 +9514,7 @@ fn test_apply_deltas_does_not_validate_children_constructed_literally() {
     // The unchecked form is a documented FFI accommodation; pin that it still
     // accepts a foreign child rather than preserving that by omission.
     let mismatched_deltas = OrderBookDeltas {
+        live_sequence: None,
         instrument_id,
         deltas: vec![mismatched_delta],
         flags: 0,

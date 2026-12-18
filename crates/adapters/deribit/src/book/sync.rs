@@ -135,6 +135,13 @@ impl BookSyncTracker {
         });
     }
 
+    pub(crate) fn live_sequence(
+        &self,
+        key: &BookKey,
+    ) -> Option<nautilus_model::data::LiveBookSequence> {
+        self.books.get(key)?.sync.live_sequence()
+    }
+
     /// Removes a book, cancelling its recovery episode.
     pub(crate) fn remove(&mut self, key: &BookKey) {
         self.books.remove(key);

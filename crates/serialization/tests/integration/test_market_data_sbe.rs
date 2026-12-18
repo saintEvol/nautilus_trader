@@ -239,6 +239,7 @@ fn test_order_book_deltas_preserve_delta_instrument_ids() {
     // round trip. Wrapper metadata matches what the constructor derives from
     // the last child.
     let value = OrderBookDeltas {
+        live_sequence: None,
         instrument_id: InstrumentId::from("AAPL.XNAS"),
         deltas: vec![
             OrderBookDelta::new(

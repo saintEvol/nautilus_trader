@@ -693,7 +693,7 @@ impl OKXDataClient {
                     ts_init,
                 ) {
                     Ok(data_vec) => {
-                        let outcome = book_sync.validate_sequence_if_subscribed(
+                        let (outcome, live_sequence) = book_sync.validate_frame_if_subscribed(
                             book_channels,
                             instrument.id(),
                             action == OKXBookAction::Snapshot,
@@ -713,7 +713,10 @@ impl OKXDataClient {
                             return;
                         }
 
-                        for data in data_vec {
+                        for mut data in data_vec {
+                            if let Data::BookDeltas(frame) = &mut data {
+                                frame.live_sequence = live_sequence.clone();
+                            }
                             Self::send_data(data_sender, data);
                         }
                     }
@@ -764,7 +767,7 @@ impl OKXDataClient {
                     ts_init,
                 ) {
                     Ok(data_vec) => {
-                        let outcome = book_sync.validate_sequence_if_subscribed(
+                        let (outcome, live_sequence) = book_sync.validate_frame_if_subscribed(
                             book_channels,
                             instrument.id(),
                             action == OKXBookAction::Snapshot,
@@ -784,7 +787,10 @@ impl OKXDataClient {
                             return;
                         }
 
-                        for data in data_vec {
+                        for mut data in data_vec {
+                            if let Data::BookDeltas(frame) = &mut data {
+                                frame.live_sequence = live_sequence.clone();
+                            }
                             Self::send_data(data_sender, data);
                         }
                     }
@@ -960,19 +966,22 @@ impl OKXDataClient {
                         ts_init,
                     ) {
                         Ok(data_vec) => {
-                            if !book_sync.record_snapshot_if_subscribed(
+                            let Some(sequence) = book_sync.accept_snapshot_frame(
                                 book_channels,
                                 instrument_id,
                                 Instant::now(),
-                            ) {
+                            ) else {
                                 return;
-                            }
+                            };
 
                             if !book_deltas.contains(&instrument_id) {
                                 return;
                             }
 
-                            for data in data_vec {
+                            for mut data in data_vec {
+                                if let Data::BookDeltas(frame) = &mut data {
+                                    frame.live_sequence = Some(sequence.clone());
+                                }
                                 Self::send_data(data_sender, data);
                             }
                         }

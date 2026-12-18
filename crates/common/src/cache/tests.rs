@@ -3314,6 +3314,78 @@ fn test_add_venue_order_id_rejects_cross_order_claim_and_retains_historical_alia
 }
 
 #[rstest]
+fn test_pending_cancel_does_not_grow_full_order_alias_or_account_indexes(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+) {
+    let account_id = AccountId::new("SIM-001");
+    let venue_order_id = VenueOrderId::new("V-0");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(audusd_sim.id)
+        .client_order_id(ClientOrderId::new("O-0"))
+        .side(OrderSide::Buy)
+        .price(Price::from("1.00000"))
+        .quantity(Quantity::from(100_000))
+        .build();
+    let client_order_id = order.client_order_id();
+    cache.add_order(order.clone(), None, None, false).unwrap();
+    cache
+        .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+    cache.update_order(&accepted).unwrap();
+
+    // Fill every index to its real capacity. Padding is unrelated to the
+    // canceled order and models the history retained by the execution cache.
+    let forward = cache.index.client_order_ids.capacity();
+    let reverse = cache.index.venue_order_ids.capacity();
+    let members = cache.index.account_orders[&account_id].capacity();
+    for i in 1..forward {
+        cache.index.client_order_ids.insert(
+            ClientOrderId::new(&format!("OF-{i}")),
+            VenueOrderId::new(&format!("VF-{i}")),
+        );
+    }
+    for i in 1..reverse {
+        cache.index.venue_order_ids.insert(
+            VenueOrderId::new(&format!("VR-{i}")),
+            ClientOrderId::new(&format!("OR-{i}")),
+        );
+    }
+    let orders = cache.index.account_orders.get_mut(&account_id).unwrap();
+    for i in 1..members {
+        orders.insert(ClientOrderId::new(&format!("OA-{i}")));
+    }
+
+    let event = OrderEventAny::PendingCancel(OrderPendingCancel::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        client_order_id,
+        Some(account_id),
+        UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+        false,
+        Some(venue_order_id),
+    ));
+    let result = cache.update_order(&event).unwrap();
+    assert_eq!(result.status(), OrderStatus::PendingCancel);
+    assert_eq!(cache.index.client_order_ids.capacity(), forward);
+    assert_eq!(cache.index.venue_order_ids.capacity(), reverse);
+    assert_eq!(cache.index.account_orders[&account_id].capacity(), members);
+    assert_eq!(
+        cache.venue_order_id(&client_order_id),
+        Some(&venue_order_id)
+    );
+    assert_eq!(
+        cache.client_order_id(&venue_order_id),
+        Some(&client_order_id)
+    );
+    assert!(cache.index.account_orders[&account_id].contains(&client_order_id));
+}
+
+#[rstest]
 fn test_index_venue_order_id_establishes_forward_mapping_when_unmapped(mut cache: Cache) {
     let client_order_id = ClientOrderId::new("O-1");
     let venue_order_id = VenueOrderId::new("V-1");

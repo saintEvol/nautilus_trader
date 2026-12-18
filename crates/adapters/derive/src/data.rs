@@ -598,14 +598,17 @@ impl DeriveDataClient {
             None
         };
 
-        if !ctx
-            .book_sync
-            .record_snapshot(channel, msg.data.timestamp, generation, Instant::now())
-        {
+        let Some(sequence) = ctx.book_sync.accept_snapshot_frame(
+            channel,
+            msg.data.timestamp,
+            generation,
+            Instant::now(),
+        ) else {
             return;
-        }
+        };
 
-        if let Some(deltas) = deltas {
+        if let Some(mut deltas) = deltas {
+            deltas.live_sequence = Some(sequence);
             Self::send_data(ctx, Data::BookDeltas(Box::new(deltas)));
         }
 

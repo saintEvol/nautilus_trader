@@ -60,6 +60,7 @@ pub enum BookPhase<P> {
 #[derive(Debug)]
 pub struct BookSync<E, P = ()> {
     phase: BookPhase<P>,
+    live_sequence: Option<Arc<()>>,
     last_update: Instant,
     pending: Option<PendingSnapshot>,
     recovery: BookRecoveryState<E>,
@@ -71,10 +72,19 @@ impl<E: Clone, P> BookSync<E, P> {
     pub fn new(now: Instant) -> Self {
         Self {
             phase: BookPhase::Waiting,
+            live_sequence: None,
             last_update: now,
             pending: None,
             recovery: BookRecoveryState::default(),
         }
+    }
+
+    /// A frame carrying this reference loses its validity as soon as this baseline is retired.
+    #[must_use]
+    pub fn live_sequence(&self) -> Option<nautilus_model::data::LiveBookSequence> {
+        self.live_sequence
+            .as_ref()
+            .map(nautilus_model::data::LiveBookSequence::observe)
     }
 
     /// Returns the synchronization phase.
@@ -141,6 +151,7 @@ impl<E: Clone, P> BookSync<E, P> {
             return false;
         }
 
+        self.live_sequence.get_or_insert_with(|| Arc::new(()));
         self.phase = BookPhase::Synced(position);
         self.pending = None;
         self.last_update = now;
@@ -165,6 +176,7 @@ impl<E: Clone, P> BookSync<E, P> {
     /// snapshot deadline owns the book; the adapter then claims a recovery. The result grants no
     /// ownership, so later calls return `Recover` again until the adapter claims one.
     pub fn gap(&mut self) -> BookSequenceOutcome {
+        self.live_sequence = None;
         self.phase = BookPhase::Recovering;
 
         let deadline_armed = self
@@ -185,6 +197,7 @@ impl<E: Clone, P> BookSync<E, P> {
     /// task cannot start, or it keeps the book owned with nothing running.
     pub fn claim(&mut self) -> Option<Arc<BookRecovery<E>>> {
         let recovery = self.recovery.claim()?;
+        self.live_sequence = None;
         self.phase = BookPhase::Recovering;
         self.pending = None;
         Some(recovery)
@@ -213,6 +226,7 @@ impl<E: Clone, P> BookSync<E, P> {
             self.pending = None;
         }
 
+        self.live_sequence = None;
         self.phase = BookPhase::Recovering;
         self.recovery.reset_on_reconnect();
     }

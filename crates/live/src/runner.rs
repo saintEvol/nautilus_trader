@@ -547,6 +547,11 @@ impl AsyncRunner {
             DataEvent::Data(data) => {
                 msgbus::send_data(MessagingSwitchboard::data_engine_process_data(), data);
             }
+            DataEvent::BookQuote(quote, sequence) => {
+                if sequence.is_current() {
+                    msgbus::send_data(MessagingSwitchboard::data_engine_process_data(), nautilus_model::data::Data::Quote(quote));
+                }
+            }
             DataEvent::ResponseEnvelope(response) => {
                 msgbus::send_any(MessagingSwitchboard::data_engine_process(), &response);
             }

@@ -867,14 +867,16 @@ fn handle_orderbook_deltas(
     let instrument_id = instrument.id();
     let is_snapshot = msg.msg_type.eq_ignore_ascii_case("snapshot");
 
-    let outcome = match u64::try_from(msg.data.u) {
-        Ok(update_id) => book_sync.validate(instrument_id, is_snapshot, update_id, Instant::now()),
+    let (outcome, sequence) = match u64::try_from(msg.data.u) {
+        Ok(update_id) => {
+            book_sync.validate_frame(instrument_id, is_snapshot, update_id, Instant::now())
+        }
         Err(e) => {
             log::error!(
                 "Invalid orderbook update ID {} for {instrument_id}: {e}",
                 msg.data.u
             );
-            BookSequenceOutcome::Recover
+            (BookSequenceOutcome::Recover, None)
         }
     };
 
@@ -899,7 +901,10 @@ fn handle_orderbook_deltas(
     }
 
     match parse_orderbook_deltas(msg, instrument, ts_init) {
-        Ok(deltas) => send_data(data_sender, Data::BookDeltas(Box::new(deltas))),
+        Ok(mut deltas) => {
+            deltas.live_sequence = sequence;
+            send_data(data_sender, Data::BookDeltas(Box::new(deltas)));
+        }
         Err(e) => {
             log::error!("Failed to parse orderbook deltas for {instrument_id}: {e}");
             start_recovery(

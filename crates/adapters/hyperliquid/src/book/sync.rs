@@ -112,11 +112,22 @@ impl BookSyncTracker {
     }
 
     /// Accepts an `l2Book` frame as a snapshot, returning whether the book may emit it.
+    #[cfg(test)]
     pub(crate) fn record_snapshot(&self, instrument_id: InstrumentId, now: Instant) -> bool {
-        self.books
-            .lock()
-            .get_mut(&instrument_id)
-            .is_some_and(|book| book.sync.accept_snapshot((), now))
+        self.accept_snapshot_frame(instrument_id, now).is_some()
+    }
+
+    pub(crate) fn accept_snapshot_frame(
+        &self,
+        instrument_id: InstrumentId,
+        now: Instant,
+    ) -> Option<nautilus_model::data::LiveBookSequence> {
+        let mut books = self.books.lock();
+        let book = books.get_mut(&instrument_id)?;
+        if !book.sync.accept_snapshot((), now) {
+            return None;
+        }
+        book.sync.live_sequence()
     }
 
     /// Revokes publication without releasing the venue subscription or its recovery.
@@ -193,7 +204,7 @@ impl BookSyncTracker {
         instrument_id: InstrumentId,
         is_snapshot: bool,
         now: Instant,
-        publish: impl FnOnce(bool, bool),
+        publish: impl FnOnce(bool, bool, Option<nautilus_model::data::LiveBookSequence>),
     ) {
         let mut books = self.books.lock();
 
@@ -212,6 +223,7 @@ impl BookSyncTracker {
                     book.depth
                         .as_ref()
                         .is_some_and(|token| !token.is_cancelled()),
+                    book.sync.live_sequence(),
                 );
             }
         }
@@ -360,7 +372,7 @@ mod tests {
         let now = Instant::now();
         let record = |snapshot| {
             let mut published = None;
-            tracker.record_compact(id, snapshot, now, |deltas, depth| {
+            tracker.record_compact(id, snapshot, now, |deltas, depth, _| {
                 published = Some((deltas, depth));
             });
             published
@@ -434,7 +446,7 @@ mod tests {
         assert!(matches!(result, Err(HyperliquidWsError::ChannelSend(_))));
         assert_eq!(phase(&tracker, id), Some(BookPhase::Synced(())));
         let mut published = None;
-        tracker.record_compact(id, false, now, |deltas, depth| {
+        tracker.record_compact(id, false, now, |deltas, depth, _| {
             published = Some((deltas, depth));
         });
         assert_eq!(published, Some((false, true)));

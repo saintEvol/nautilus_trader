@@ -659,10 +659,10 @@ impl HyperliquidDataClient {
                                         log::error!("Failed to send quote tick: {e}");
                                     }
                                 }
-                                NautilusWsMessage::Deltas(deltas) => {
-                                    if book_sync
-                                        .record_snapshot(deltas.instrument_id, Instant::now())
-                                        && let Err(e) = data_sender.send(DataEvent::Data(
+                                NautilusWsMessage::Deltas(mut deltas) => {
+                                    let Some(sequence) = book_sync.accept_snapshot_frame(deltas.instrument_id, Instant::now()) else { continue };
+                                    deltas.live_sequence = Some(sequence);
+                                    if let Err(e) = data_sender.send(DataEvent::Data(
                                             Data::BookDeltas(Box::new(deltas)),
                                         ))
                                     {
@@ -670,7 +670,7 @@ impl HyperliquidDataClient {
                                     }
                                 }
                                 NautilusWsMessage::CompactBook {
-                                    deltas, depth, is_snapshot, output_gate,
+                                    mut deltas, depth, is_snapshot, output_gate,
                                 } => {
                                     // Keep retirement serialized with synchronization and publication
                                     let output = output_gate.lock();
@@ -689,7 +689,8 @@ impl HyperliquidDataClient {
                                         deltas.instrument_id,
                                         is_snapshot,
                                         Instant::now(),
-                                        |publish_deltas, publish_depth| {
+                                        |publish_deltas, publish_depth, sequence| {
+                                            deltas.live_sequence = sequence;
                                             if publish_deltas
                                                 && let Err(e) = data_sender.send(DataEvent::Data(
                                                     Data::BookDeltas(Box::new(deltas)),

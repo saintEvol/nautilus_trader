@@ -165,6 +165,7 @@ fn decode_order_book_deltas_body(
     }
 
     Ok(OrderBookDeltas {
+        live_sequence: None,
         instrument_id,
         deltas: std::mem::take(scratch),
         flags,

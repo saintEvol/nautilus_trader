@@ -62,41 +62,64 @@ impl BookSyncTracker {
         self.books.lock().clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn record_snapshot_if_subscribed(
         &self,
         active_delta_subs: &DashSet<InstrumentId>,
         instrument_id: InstrumentId,
         now: Instant,
     ) -> bool {
-        // Checked under the state lock: clearing paths drop the subscription
-        // first, so a racing unsubscribe cannot land between this check and
-        // the insert below. No subscription guard is held while acquiring this lock.
-        let mut books = self.books.lock();
-
-        if !active_delta_subs.contains(&instrument_id) {
-            return false;
-        }
-
-        books
-            .entry(instrument_id)
-            .or_insert_with(|| Book::new(now))
-            .accept_snapshot((), now)
+        self.accept_snapshot_frame(active_delta_subs, instrument_id, now)
+            .is_some()
     }
 
+    pub(crate) fn accept_snapshot_frame(
+        &self,
+        active_delta_subs: &DashSet<InstrumentId>,
+        instrument_id: InstrumentId,
+        now: Instant,
+    ) -> Option<(nautilus_model::data::LiveBookSequence, bool)> {
+        let mut books = self.books.lock();
+        if !active_delta_subs.contains(&instrument_id) {
+            return None;
+        }
+        let book = books.entry(instrument_id).or_insert_with(|| Book::new(now));
+        let needs_baseline = book.position().is_none();
+        if !book.accept_snapshot((), now) {
+            return None;
+        }
+        Some((book.live_sequence()?, needs_baseline))
+    }
+
+    #[cfg(test)]
     pub(crate) fn validate_incremental_if_subscribed(
         &self,
         active_delta_subs: &DashSet<InstrumentId>,
         instrument_id: InstrumentId,
         now: Instant,
     ) -> BookSequenceOutcome {
-        // Checked under the state lock, as in `record_snapshot_if_subscribed`.
+        self.validate_incremental_frame(active_delta_subs, instrument_id, now)
+            .0
+    }
+
+    pub(crate) fn validate_incremental_frame(
+        &self,
+        active_delta_subs: &DashSet<InstrumentId>,
+        instrument_id: InstrumentId,
+        now: Instant,
+    ) -> (
+        BookSequenceOutcome,
+        Option<nautilus_model::data::LiveBookSequence>,
+    ) {
         let mut books = self.books.lock();
-
         if !active_delta_subs.contains(&instrument_id) {
-            return BookSequenceOutcome::Suppress;
+            return (BookSequenceOutcome::Suppress, None);
         }
-
-        validate_incremental(&mut books, instrument_id, now)
+        let outcome = validate_incremental(&mut books, instrument_id, now);
+        (
+            outcome,
+            books.get(&instrument_id).and_then(Book::live_sequence),
+        )
     }
 
     #[cfg(test)]

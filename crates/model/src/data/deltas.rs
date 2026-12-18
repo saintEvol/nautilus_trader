@@ -45,6 +45,9 @@ use crate::{enums::RecordFlag, identifiers::InstrumentId};
 pub struct OrderBookDeltas {
     /// The instrument ID for the book.
     pub instrument_id: InstrumentId,
+    /// Validity of a sequence-checked live baseline. Only its producer holds the strong reference.
+    #[serde(skip)]
+    pub live_sequence: Option<super::LiveBookSequence>,
     /// The order book deltas.
     pub deltas: Vec<OrderBookDelta>,
     /// The record flags bit field, indicating event end and data information.
@@ -112,6 +115,7 @@ impl OrderBookDeltas {
         let ts_event = last.ts_event;
         let ts_init = last.ts_init;
         Ok(Self {
+            live_sequence: None,
             instrument_id,
             deltas,
             flags,

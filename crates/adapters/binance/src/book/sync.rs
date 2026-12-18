@@ -153,7 +153,7 @@ impl BookSyncTracker {
                 book.sync.advance(position, Instant::now());
 
                 if let Some(deltas) = update.deltas {
-                    self.send(deltas);
+                    self.send(deltas, &book.sync);
                 }
 
                 None
@@ -164,6 +164,7 @@ impl BookSyncTracker {
                 None
             }
             BookSequenceOutcome::Recover => {
+                book.sync.gap();
                 log::warn!(
                     "Book sequence gap for {instrument_id}: \
                      last_update_id={last_update_id}, {update}; requesting a fresh snapshot"
@@ -240,11 +241,11 @@ impl BookSyncTracker {
             set_event_time(&mut snapshot_deltas, first.ts_event);
         }
 
-        self.send(snapshot_deltas);
+        self.send(snapshot_deltas, &book.sync);
         let replayed_count = replay.len();
 
         for deltas in replay {
-            self.send(deltas);
+            self.send(deltas, &book.sync);
         }
 
         log::debug!(
@@ -267,7 +268,8 @@ impl BookSyncTracker {
         }
     }
 
-    fn send(&self, deltas: OrderBookDeltas) {
+    fn send(&self, mut deltas: OrderBookDeltas, sync: &BookSync<BinanceBookError, DepthPosition>) {
+        deltas.live_sequence = sync.live_sequence();
         if let Err(e) = self
             .sender
             .send(DataEvent::Data(Data::BookDeltas(Box::new(deltas))))

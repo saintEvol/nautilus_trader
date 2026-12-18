@@ -16042,6 +16042,8 @@ mod tests {
 
         // Simulate a recovery in flight: the replayed snapshot diffs to
         // nothing, but it is still the current book and must open the gate.
+        // Recovery starts a new live sequence, which opens with a complete
+        // baseline even though the levels are unchanged.
         ctx.subscriptions
             .book_sync
             .request_recovery(instrument_id, Instant::now());
@@ -16049,10 +16051,9 @@ mod tests {
         handle_market_message(make_snapshot(market, asset_id_str, &levels), &ctx);
 
         let batches = collect_delta_batches(&mut data_rx);
-        assert!(
-            batches.is_empty(),
-            "identical snapshot must not emit deltas: {batches:?}",
-        );
+        assert_eq!(batches.len(), 1, "{batches:?}");
+        assert_eq!(batches[0].deltas.len(), levels.len() + 1, "{batches:?}");
+        assert_eq!(batches[0].deltas[0].action, BookAction::Clear);
         assert!(
             !ctx.subscriptions.book_sync.book_gated(instrument_id),
             "no-op snapshot must still record acceptance",
